@@ -377,6 +377,14 @@ th.actc{background:var(--panel-2);z-index:3}
 tr.hit td{background:#e9f8ef!important}
 
 </style>
+<link rel="manifest" href="./manifest.webmanifest">
+<meta name="theme-color" content="#08285F">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Inventory Audit">
+<link rel="icon" type="image/svg+xml" href="./assets/inventory-audit-icon.svg">
+<link rel="apple-touch-icon" href="./assets/inventory-audit-icon.svg">
 </head>
 <body>
 <div id="root"></div>
@@ -2922,6 +2930,35 @@ function vUsers(host){
 window.addEventListener("beforeunload",snap);
 render(); boot();
 window.addEventListener("pagehide",()=>{try{snap()}catch(e){}});
+</script>
+
+<script>
+(()=> {
+ let installPrompt=null;
+ const addInstallButton=()=>{
+   if(document.getElementById("pwa-install-button"))return;
+   const b=document.createElement("button");
+   b.id="pwa-install-button";b.type="button";b.textContent="⬇ Install App";
+   b.setAttribute("aria-label","Install Inventory Audit app");
+   b.style.cssText="position:fixed;right:14px;bottom:82px;z-index:9999;background:#08285F;color:#fff;border:2px solid #12C978;border-radius:8px;padding:11px 15px;font:600 14px Inter,system-ui;box-shadow:0 3px 14px #0003;display:none";
+   b.addEventListener("click",async()=>{
+     if(!installPrompt){alert("Android Chrome: menu ⋮ > Install app. iPhone Safari: Share > Add to Home Screen.");return;}
+     installPrompt.prompt();await installPrompt.userChoice;installPrompt=null;b.style.display="none";
+   });
+   document.body.appendChild(b);
+ };
+ window.addEventListener("beforeinstallprompt",event=>{
+   event.preventDefault();installPrompt=event;addInstallButton();
+   const b=document.getElementById("pwa-install-button");if(b)b.style.display="block";
+ });
+ window.addEventListener("appinstalled",()=>{
+   const b=document.getElementById("pwa-install-button");if(b)b.remove();
+ });
+ if("serviceWorker" in navigator){
+   window.addEventListener("load",()=>navigator.serviceWorker.register("./service-worker.js",{scope:"./"}).catch(err=>console.warn("PWA service worker registration failed",err)));
+ }
+ addInstallButton();
+})();
 </script>
 </body>
 </html>
