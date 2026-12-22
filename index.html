@@ -413,24 +413,6 @@ const S={
 S.kb=(()=>{try{return localStorage.getItem("wms.kb")==="1"}catch(e){return false}})();
 S.kbm=(()=>{try{return localStorage.getItem("wms.kbm")==="none"?"none":"compat"}catch(e){return"compat"}})();
 let DB=null, DL=null;
-/* Audit mode (per device): "reco" = scan against the uploaded stock, "blind" = count only */
-S.mode=(()=>{try{return localStorage.getItem("wms.mode")==="blind"?"blind":"reco"}catch(e){return"reco"}})();
-S.blindCat=(()=>{try{return localStorage.getItem("wms.blindCat")||""}catch(e){return""}})();
-const isBlind=()=>S.mode==="blind";
-function setPref(k,key,v){S[k]=v;try{localStorage.setItem(key,v)}catch(e){}render()}
-function modePicker(){
-  const seg=el("div",{class:"seg"});
-  [["blind","Blind Scanning"],["reco","Scanning with Reco"]].forEach(m=>seg.append(el("button",{type:"button","aria-pressed":String(S.mode===m[0]),onclick(){setPref("mode","wms.mode",m[0])}},m[1])));
-  const card=el("div",{class:"card"},el("h3",{text:"Audit mode"}),seg,
-    el("p",{class:"hint",text:isBlind()?"EAN scan karein, qty dalein aur submit karein. Har entry turant Google Sheet me jati hai. Short / excess nahi dikhega.":"System stock se milan hota hai. Data bin Submit karne par Google Sheet me jata hai."}));
-  if(isBlind()){
-    const sel=el("select",{onchange(e){setPref("blindCat","wms.blindCat",e.target.value)}},
-      [["","Upload file ke hisaab se"],["ELECTRONICS","Electronics"],["APPAREL","Apparel"],["COSMETICS","Cosmetics"]].map(c=>el("option",{value:c[0],text:c[1]})));
-    sel.value=S.blindCat;
-    card.append(el("label",{class:"f"},el("span",{text:"Category"}),sel));
-  }
-  return card;
-}
 let VER=0,_tot=null,_totV=-1;   // data version: totals() is cached until something changes
 const SANDBOX = !!(typeof window!=="undefined" && window.claude && window.claude.use);
 
@@ -488,7 +470,7 @@ let MODAL_OPEN=0,LAST_TOUCH=0;
 ["touchstart","touchmove","pointerdown","wheel","scroll"].forEach(ev=>document.addEventListener(ev,()=>{LAST_TOUCH=Date.now()},{capture:true,passive:true}));
 function focusNoKb(i){if(!i)return;try{i.focus({preventScroll:true})}catch(e){try{i.focus()}catch(_){}}}
 function kbLabel(){return S.kb?"⌨ Keyboard ON":"⌨ Keyboard OFF"}
-const kbmLabel=()=>"Scan mode "+(S.kbm==="none"?"B":"A");
+const kbmLabel=()=>S.kbm==="none"?"B · Camera":"A · HHD / Scanner";
 function hideKb(){if(S.kb)return;try{if(navigator.virtualKeyboard&&navigator.virtualKeyboard.hide)navigator.virtualKeyboard.hide()}catch(e){}}
 /* Keyboard OFF, mode A (default): the box is a normal text box (so every scanner type can write into it) but the browser is told
    not to pop the keyboard up by itself. Mode B additionally sets inputmode=none (hides the keyboard harder, but a few scanners cannot type then). */
@@ -509,8 +491,51 @@ function kbButton(focusEl,onChange){
     if(onChange)onChange()};
   b.addEventListener("click",()=>{S.kb=!S.kb;try{localStorage.setItem("wms.kb",S.kb?"1":"0")}catch(e){}reapply()});
   m.addEventListener("click",()=>{S.kbm=S.kbm==="none"?"compat":"none";try{localStorage.setItem("wms.kbm",S.kbm)}catch(e){}reapply();
-    toast(S.kbm==="none"?"Scan mode B: keyboard hidden harder (use if keyboard keeps popping up)":"Scan mode A: normal input (use if the scanner does not type)","good")});
-  wrap.append(b,m);return wrap}
+    toast(S.kbm==="none"?"Mode B: mobile camera se scan karein":"Mode A: HHD / scanner se scan karein","good")});
+  const cam=el("button",{type:"button",class:"btn hv sm cambtn",style:S.kbm==="none"?"":"display:none",
+    onclick(){openCamera(typeof focusEl==="function"?focusEl():focusEl)}},"📷 Scan");
+  m.addEventListener("click",()=>{cam.style.display=S.kbm==="none"?"":"none"});
+  wrap.append(b,m,cam);return wrap}
+let camStop=null,zxingP=null;
+function loadZxing(){return zxingP||(zxingP=new Promise((res,rej)=>{const t=el("script",{src:"https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"});
+  t.onload=()=>res(window.ZXing);t.onerror=()=>{zxingP=null;rej(new Error("Camera scanner load nahi hua — internet check karein"))};document.head.append(t)}))}
+function beep(){try{navigator.vibrate&&navigator.vibrate(60)}catch(e){}}
+/* Camera fills the box and presses Enter, exactly like a hardware scanner. It stays open while each code saves by itself. */
+async function openCamera(input){
+  if(camStop)camStop();
+  if(!input)return;
+  const video=el("video",{playsinline:"",muted:"",style:"width:100%;max-height:70vh;object-fit:cover"});
+  const msg=el("div",{style:"color:#fff;padding:10px;text-align:center",text:"Barcode camera ke saamne rakhein"});
+  const box=el("div",{style:"position:fixed;inset:0;z-index:40;background:#000;display:flex;flex-direction:column;justify-content:center"},video,msg,
+    el("button",{type:"button",class:"btn hv",style:"margin:10px",onclick(){camStop&&camStop()}},"Camera band karein"));
+  document.body.append(box);
+  let dead=false,stream=null,reader=null,last="",seen=0;
+  camStop=()=>{dead=true;camStop=null;if(reader)reader.reset();if(stream)stream.getTracks().forEach(t=>t.stop());box.remove()};
+  const stop=camStop;
+  function hit(code){
+    const now=Date.now(),same=code===last&&now-seen<1500;last=code;seen=now;
+    if(dead||same)return;          // the same label must leave the view before it counts again
+    beep();msg.textContent="✓ "+code;
+    input.value=code;input.dispatchEvent(new Event("input"));
+    input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}));
+    setTimeout(()=>{if(!input.isConnected||input.value||MODAL_OPEN>0)stop()},60);   // next step needs the screen
+  }
+  try{
+    const cons={video:{facingMode:"environment",width:{ideal:1280}}};
+    if("BarcodeDetector" in window){
+      const det=new window.BarcodeDetector();
+      stream=await navigator.mediaDevices.getUserMedia(cons);
+      if(dead){stream.getTracks().forEach(t=>t.stop());return}
+      video.srcObject=stream;video.muted=true;await video.play();
+      (async function loop(){if(dead)return;try{const f=await det.detect(video);if(f.length)hit(f[0].rawValue)}catch(e){}setTimeout(loop,90)})();
+    }else{
+      const Z=await loadZxing();if(dead)return;
+      reader=new Z.BrowserMultiFormatReader(null,150);
+      await reader.decodeFromConstraints(cons,video,res=>{if(res)hit(res.getText())});
+      if(dead)reader.reset();
+    }
+  }catch(e){stop();toast(e&&e.name==="NotAllowedError"?"Camera permission allow karein":"Camera start nahi hua: "+(e&&e.message||e),"err")}
+}
 function uiModal(build,tone){
   return new Promise(resolve=>{
     const back=el("div",{class:"mdl-back"}),box=el("div",{class:"mdl "+(tone||""),tabindex:"-1",role:"dialog","aria-modal":"true"});
@@ -702,7 +727,8 @@ function loadSync(){try{const o=JSON.parse(localStorage.getItem(SYNC_LS)||"null"
   S.sync.dirtyIds=new Set(o.d||[]);S.sync.deletedIds=new Set(o.x||[]);S.sync.tomb=new Set(o.t||[]);S.sync.rev=o.rev||0;S.sync.mver=o.mver||"";
   S.sync.doneSnap=o.ds||{};S.sync.userSnap=o.us||{};S.sync.cfgSnap=o.cs||""}catch(e){}}
 /* While a bin is open for scanning, NOTHING goes over the internet: scans are saved on the device and uploaded by Submit only. */
-function syncPaused(){return !!(!isBlind()&&S.view==="scan"&&S.activeShelf&&S.me&&S.cfg.taskStatus!=="COMPLETE"&&!S.shelfDone[S.activeShelf]&&lockState(S.activeShelf)==="mine")}
+const unsent=()=>Object.keys(S.shelfDone).filter(k=>S.sync.doneSnap[k]!==JSON.stringify(S.shelfDone[k]));
+function syncPaused(){return !!(!unsent().length&&S.view==="scan"&&S.activeShelf&&S.me&&S.cfg.taskStatus!=="COMPLETE"&&!S.shelfDone[S.activeShelf]&&lockState(S.activeShelf)==="mine")}
 function scanChip(){if(!S.activeShelf)return;const n=lineRows(S.activeShelf).reduce((a,l)=>a+num(l.qty),0);cloudChip("📦 "+fmt(n)+" pcs saved on device · uploads on Submit","live")}
 function cloudReady(){return !SANDBOX&&/^https:\/\/script\.google(usercontent)?\.com\//.test(String(S.cloud.url||"").trim())&&!!S.cloud.key}
 function cloudChip(txt,cls){const c=$("#cloudChip");if(!c)return;
@@ -714,7 +740,7 @@ function pendingInfo(o){
   o=o||{};
   const lines=[],seen=new Set();
   for(const id of S.sync.dirtyIds){if(S.sync.tomb.has(id))continue;const l=S.idx.lineKey.get(id);if(!l)continue;
-    if(!S.shelfDone[l.shelf]&&S.idx.masterShelf.has(l.shelf)&&l.shelf!==o.shelf&&!l.live)continue;   // bin not submitted yet: scans stay on the device
+    if(!S.shelfDone[l.shelf]&&S.idx.masterShelf.has(l.shelf)&&l.shelf!==o.shelf)continue;   // bin not submitted yet: scans stay on the device
     lines.push(l);seen.add(String(id))}
   if(o.shelf&&S.me){lineRows(o.shelf).forEach(l=>{const id=String(l.id);if(seen.has(id)||S.sync.tomb.has(id))return;
     if(isAdmin()||l.by===S.me.id||(l.userQty&&l.userQty[S.me.id]!=null)){lines.push(l);seen.add(id)}})}
@@ -723,7 +749,7 @@ function pendingInfo(o){
   const usersUp=S.users.filter(u=>S.sync.userSnap[u.id]!==JSON.stringify(u));
   const usersDel=Object.keys(S.sync.userSnap).filter(id=>!S.users.some(u=>u.id===id));
   const cfgPatch=(S.cfg.taskId&&settingsSig()!==S.sync.cfgSnap)?SETTING_KEYS.reduce((o,k)=>(o[k]=S.cfg[k],o),{}):null;
-  return{taskId:S.cfg.taskId||"",since:S.sync.rev,mver:S.sync.mver,lines,deletedIds:(o.shelf||isBlind())?[...S.sync.deletedIds]:[],doneOps,usersUp,usersDel,cfgPatch,cver:CVER,dev:DEV,by:S.me?S.me.id:""};
+  return{taskId:S.cfg.taskId||"",since:S.sync.rev,mver:S.sync.mver,lines,deletedIds:[...S.sync.deletedIds],doneOps,usersUp,usersDel,cfgPatch,cver:CVER,dev:DEV,by:S.me?S.me.id:""};
 }
 const emptyPending=()=>({taskId:S.cfg.taskId||"",since:S.sync.rev,mver:S.sync.mver,lines:[],deletedIds:[],doneOps:{},usersUp:[],usersDel:[],cfgPatch:null,cver:CVER,dev:DEV,by:S.me?S.me.id:""});
 const hasPending=p=>!!(p.lines.length||p.deletedIds.length||Object.keys(p.doneOps).length||p.usersUp.length||p.usersDel.length||p.cfgPatch);
@@ -773,8 +799,8 @@ async function cloudPing(){
   S.cloud.err="";return j;
 }
 /* master rows travel as [shelf,sku,desc,category,qty,uom] - about 3x smaller than objects */
-const packMaster=rows=>rows.map(r=>[r.shelf,r.sku,r.desc||"",r.category||"",r.qty,r.uom||"",r.seller||""]);
-const unpackMaster=a=>({shelf:a[0],sku:a[1],desc:a[2],category:a[3],qty:a[4],uom:a[5],seller:a[6]||""});
+const packMaster=rows=>rows.map(r=>[r.shelf,r.sku,r.desc||"",r.category||"",r.qty,r.uom||"",r.seller||"",r.life||0]);
+const unpackMaster=a=>({shelf:a[0],sku:a[1],desc:a[2],category:a[3],qty:a[4],uom:a[5],seller:a[6]||"",life:a[7]||0});
 async function fetchMaster(expectMver){
   const out=[];let off=0,total=1,mver=expectMver||"";
   while(off<total){
@@ -889,7 +915,7 @@ async function syncOnce(o){
   if(!o.force&&syncPaused())return{ok:true,paused:true};
   if(syncing){syncAgain=true;return{ok:true,queued:true}}
   syncing=true;syncAgain=false;
-  const p=(o.pullOnly||(!S.cloud.auto&&!o.manual))?emptyPending():pendingInfo(o);
+  const p=((o.pullOnly||(!S.cloud.auto&&!o.manual))&&!unsent().length)?emptyPending():pendingInfo(o);
   const inflight=p.lines.map(l=>String(l.id)),inflightDel=p.deletedIds.slice();
   if(hasPending(p)){inflight.forEach(id=>S.sync.dirtyIds.delete(id));inflightDel.forEach(id=>S.sync.deletedIds.delete(id));cloudChip("Syncing…")}
   const x={usersSig:JSON.stringify(S.users),doneSig:JSON.stringify(S.shelfDone),cfgSigSent:settingsSig()};
@@ -911,7 +937,7 @@ async function syncOnce(o){
     rejInfo.ack=d.ack||{};
     if(o.shelf){const gs=new Set((d.gone||[]).map(String));const L=p.lines.filter(l=>l.shelf===o.shelf&&!gs.has(String(l.id)));rejInfo.sentAck={n:L.length,q:L.reduce((a,l)=>a+num(l.qty),0)}}
     if(d.rejectedOps&&d.rejectedOps.length){
-      d.rejectedOps.forEach(sh=>{delete S.shelfDone[sh];delete S.sync.doneSnap[sh]});rebuildIndexes();changed=true;
+      d.rejectedOps.forEach(sh=>{delete S.shelfDone[sh];delete S.sync.doneSnap[sh];lineRows(sh).forEach(l=>S.sync.dirtyIds.add(String(l.id)))});rebuildIndexes();changed=true;
       rejInfo.rejectedOps=d.rejectedOps.slice();
       toast("Submit rejected: bin "+d.rejectedOps.join(", ")+" is locked by another user","err")}
     if(d.serverEmpty&&!S.cloud.migrated&&S.master.length){await migrateToCloud();queuePush(200)}
@@ -1035,6 +1061,10 @@ async function login(username,pw){
   S.me=u; snap(); return u;
 }
 const isAdmin=()=>!!(S.me&&S.me.role==="admin");
+/* Rights: admin sees everything; an operator sees only what the admin ticked (default: scanning, both types). */
+const RIGHTS=[["scan","Scan"],["blind","Blind Scanning"],["reco","Scanning with Reco"],["dash","Dashboard"],["setup","Upload data"],["search","Master search"],["life","Shelf life"],["summary","Summary"],["export","Export"],["cloud","Cloud Sync"]];
+const rightsOf=u=>Array.isArray(u&&u.rights)?u.rights:["scan","blind","reco"];
+const can=k=>isAdmin()||k==="scan"||rightsOf(S.me).indexOf(k)>=0;
 const canTouch=l=>isAdmin()||(S.me&&l.by===S.me.id);
 
 const NAV=[
@@ -1057,6 +1087,7 @@ let renderHard=false;
 function renderBlocked(){
   const a=document.activeElement;
   const typing=a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)&&String(a.value||"").length>0&&a.type!=="checkbox";
+  if(camStop)return true;
   if(S.formDirty&&S.formDirty())return true;
   return !S.me||typing||S.view==="setup"||S.view==="users"||S.view==="cloud";
 }
@@ -1064,7 +1095,7 @@ function renderBlocked(){
 /* data that the scan screen actually shows - a soft render is skipped when none of it changed (other users scanning other bins) */
 function activeSig(){
   const sh=S.activeShelf;
-  if(sh)return [lineRows(sh).map(l=>l.id+":"+l.qty+":"+(l.ts||"")).join("|"),JSON.stringify(S.shelfDone[sh]||null),JSON.stringify([(shelfLock(sh)||{}).by,(shelfLock(sh)||{}).dev]),S.cfg.taskStatus,masterRows(sh).length].join("#");
+  if(sh)return [lineRows(sh).map(l=>l.id+":"+l.qty+":"+(l.ts||"")).join("|"),JSON.stringify(S.shelfDone[sh]||null),JSON.stringify(shelfLock(sh)||null),S.cfg.taskStatus,masterRows(sh).length].join("#");
   return JSON.stringify([S.cfg.shelfLocks,S.shelfDone,S.lines.length,S.master.length,S.cfg.taskStatus]);
 }
 function scheduleRender(soft,delay){if(!soft)renderHard=true;clearTimeout(renderT);
@@ -1088,6 +1119,7 @@ function render(){
   const keepScroll=(S.booted&&S.me&&_scrollKey===scrollKey)?captureScroll():null;
   if(!S.booted){root.replaceChildren(el("div",{class:"gate"},el("p",{class:"muted",text:"Loading…"})));return}
   if(!S.me){root.replaceChildren(gate());return}
+  if(S.view==="users"?!isAdmin():!can(S.view))S.view="scan";
   const t=totals();
   const top=el("header",{class:"top"},
     el("div",{class:"logo"},
@@ -1109,7 +1141,7 @@ function render(){
   const aside=el("aside",{});
   NAV.forEach(n=>{
     if(n.g){aside.append(el("div",{class:"navgrp",text:n.g}));return}
-    if(n.v==="users"&&!isAdmin())return;
+    if(n.v==="users"?!isAdmin():!can(n.v))return;
     const bdg=n.v==="scan"&&t.pending?String(t.pending):"";
     aside.append(el("button",{class:"nb","aria-current":String(S.view===n.v),
       style:"--acc:var(--"+(n.c||"c1")+")",
@@ -1123,6 +1155,7 @@ function render(){
   main.append(el("div",{class:"foot"},
     APP+" · "+(S.cfg.job||"Untitled count")+" · Prepared by "+(S.cfg.author||"—")+
     (S.cfg.site?" · "+S.cfg.site:"")+" · generated "+new Date().toLocaleString("en-IN")));
+  aside.querySelectorAll(".navgrp").forEach(g=>{if(!g.nextElementSibling||g.nextElementSibling.classList.contains("navgrp"))g.remove()});
   root.replaceChildren(top,el("div",{class:"shell"},aside,main));
   _scrollKey=scrollKey;if(keepScroll)restoreScroll(keepScroll);
   S._sig=activeSig();
@@ -1247,6 +1280,7 @@ function autoCompleteTask(){
 }
 function cycleControl(host,t){
   ensureTask();
+  if(!can("setup"))return;
   const ready=taskReady(), complete=S.cfg.taskStatus==="COMPLETE";
   const bar=el("div",{class:"cycle-bar"},
     el("div",{},el("span",{class:"state",text:complete?"✓ Task Completed":ready?"✓ All Bins Completed":"Audit Task in Progress"}),
@@ -1365,10 +1399,10 @@ async function downloadCategoryTemplate(){
   // optional Downloads helper, which may not be available in every deployment.
   S.cfg.templateDownloaded=true;
   save("state");
-  const rows=[["Category","Shelf","SKU","Seller","Qty"],
-    ["Apparel","A-01-01","8901234567890","Seller One",10],
-    ["Cosmetics","A-01-02","8901234567891","Seller Two",5],
-    ["Electronics","A-01-03","8901234567892","Seller Three",8]];
+  const rows=[["Category","Shelf","SKU","Seller","Qty","Shelf Life Months"],
+    ["Apparel","A-01-01","8901234567890","Seller One",10,""],
+    ["Cosmetics","A-01-02","8901234567891","Seller Two",5,24],
+    ["Electronics","A-01-03","8901234567892","Seller Three",8,""]];
   const csv="\uFEFF"+toCsv(rows);
   try{
     const blob=new Blob([csv],{type:"text/csv;charset=utf-8;"});
@@ -1507,7 +1541,8 @@ const HEAD={category:["category","cat","type","productcategory"],
   seller:["seller","sellername","sellerid","sellercode","vendor","vendorname","supplier"],
   qty:["qty","quantity","systemqty","stock","stockqty","bookqty","onhand","soh","systemquantity","qtyonhand"],
   desc:["desc","description","itemname","productname","name","itemdescription","materialdescription"],
-  uom:["uom","unit","units","measure","baseuom"]};
+  uom:["uom","unit","units","measure","baseuom"],
+  life:["shelflife","shelflifemonth","shelflifemonths","shelflifeinmonth","shelflifeinmonths"]};
 function parseImport(text){
   const rows=splitRows(text); if(!rows.length)return{error:"Nothing to read."};
   const key=c=>String(c).toLowerCase().replace(/[^a-z0-9]/g,"");
@@ -1531,6 +1566,7 @@ function parseImport(text){
     out.push({category:category.replace(/^./,x=>x.toUpperCase()),shelf:shelf,sku:sku,qty:num(r[idx.qty]),
       desc:idx.desc!==undefined?String(r[idx.desc]||"").trim():"",
       uom:idx.uom!==undefined?String(r[idx.uom]||"").trim():"",
+      life:idx.life!==undefined?num(r[idx.life]):0,
       seller:idx.seller!==undefined?String(r[idx.seller]||"").trim():""})});
   if(!out.length)return{error:"No usable rows — Category, Shelf, SKU and Qty are required."};
   const cats=new Map();out.forEach(r=>{const c=cats.get(r.shelf)||new Set();c.add(norm(r.category));cats.set(r.shelf,c)});
@@ -1586,7 +1622,7 @@ async function claimShelf(shelf,takeover){
   /* the SERVER decides - the bin only opens after the lock is confirmed, so two users can never both start it */
   const close=uiBusy("Bin "+shelf+" lock ho raha hai…");
   try{
-    const j=await cloudCall({key:S.cloud.key,action:"claim",taskId:S.cfg.taskId,shelf:shelf,takeover:!!takeover,dev:DEV,user:{id:S.me.id,name:S.me.name}},null,20000);
+    const j=await cloudCall({key:S.cloud.key,action:"claim",taskId:S.cfg.taskId,shelf:shelf,takeover:!!takeover,pendingDone:unsent(),dev:DEV,user:{id:S.me.id,name:S.me.name}},null,20000);
     S.cfg.shelfLocks=S.cfg.shelfLocks||{};S.cfg.shelfLocks[shelf]=j.data.lock;snap();
     return true;
   }catch(e){
@@ -1629,7 +1665,6 @@ function appendScan(shelf,sku,extra){
       seller:sellerOf(shelf,sku),dev:DEV,extra:!!extra.extra,nonNum:!!extra.nonNum};
     row.userQty[S.me.id]=inc;S.lines.push(row); if(!S.idx.lineShelf.has(shelf))S.idx.lineShelf.set(shelf,[]); S.idx.lineShelf.get(shelf).push(row); S.idx.lineKey.set(String(row.id),row);
   }
-  row.live=isBlind();
   if(S.sync)S.sync.dirtyIds.add(String(row.id));
   save("lines");
 }
@@ -1639,18 +1674,104 @@ function userVisibleLines(){
 }
 
 /*────── SCAN ──────*/
+function expiryFrom(mfg,m){
+  const n=Math.floor(num(m));if(!mfg||n<1)return"";
+  const [y,mo,d]=mfg.split("-").map(Number);
+  const last=new Date(Date.UTC(y,mo-1+n+1,0));
+  if(isNaN(last)||y<1900)return"";
+  last.setUTCDate(Math.min(d,last.getUTCDate()));
+  return last.toISOString().slice(0,10);
+}
+S.mode=(()=>{try{return localStorage.getItem("wms.mode")==="blind"?"blind":"reco"}catch(e){return"reco"}})();
+function modePicker(){
+  const seg=el("div",{class:"seg"});
+  [["blind","Blind Scanning"],["reco","Scanning with Reco"]].filter(m=>can(m[0])).forEach(m=>seg.append(el("button",{type:"button","aria-pressed":String(S.mode===m[0]),onclick(){
+    S.mode=m[0];try{localStorage.setItem("wms.mode",S.mode)}catch(e){}render()}},m[1])));
+  return el("div",{class:"card"},el("h3",{text:"Audit mode"}),seg);
+}
+/* ---- blind scanning: own store, no upload, no lock, no reco ---- */
+const BL=(()=>{try{const o=JSON.parse(localStorage.getItem("wms.blind"));if(o&&o.outbox)return o}catch(e){}return{bin:"",rows:[],outbox:[],cat:"ELECTRONICS"}})();
+function blSave(){try{localStorage.setItem("wms.blind",JSON.stringify(BL))}catch(e){toast("Device storage full — upload pending data pehle","err")}}
+let blBusy=false,blErr="";
+async function flushBlind(){
+  if(blBusy||!BL.outbox.length||!cloudReady())return;
+  blBusy=true;
+  try{while(BL.outbox.length){
+    await cloudCall(Object.assign({key:S.cloud.key,action:"blindSubmit"},BL.outbox[0]),null,60000);
+    BL.outbox.shift();blSave();blErr="";
+  }}catch(e){blErr=e.message||"Upload failed"}
+  finally{blBusy=false;const n=$("#blPend");if(n)n.textContent=blStatus()}
+}
+function blStatus(){return BL.outbox.length?BL.outbox.length+" bin upload baaki"+(blErr?" — "+blErr:""):"Sab submitted bins Google Sheet me save hain"}
+setInterval(flushBlind,10000);
+window.addEventListener("online",flushBlind);
+function vBlind(host){
+  S.formDirty=null;
+  host.append(el("div",{class:"hint",id:"blPend",style:"margin-bottom:8px",text:blStatus()}));
+  const box=(ph,onEnter)=>{const i=el("input",{class:"big",type:"text",placeholder:ph,autocomplete:"off",autocapitalize:"characters",spellcheck:"false",
+    onkeydown(e){if(e.key==="Enter"){e.preventDefault();const v=norm(i.value);if(v)onEnter(v,i)}}});kbAttrs(i,"text");return i};
+  const okBtn=(label,i)=>el("button",{type:"button",class:"btn hv",style:"margin-top:8px",onclick(){i.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter"}))}},label);
+  if(!BL.bin){
+    const bin=box("Scan bin barcode…",v=>{BL.bin=v;BL.rows=[];blSave();render()});
+    host.append(el("div",{class:"card"},el("div",{class:"lblrow"},el("span",{text:"Bin scan"}),kbButton(bin)),bin,okBtn("Open bin",bin)));
+    setTimeout(()=>focusNoKb(bin),30);return;
+  }
+  const fld=(label,i)=>el("label",{class:"f"},el("span",{text:label}),i);
+  const cat=el("select",{onchange(){BL.cat=cat.value;blSave();paint()}},["ELECTRONICS","APPAREL","COSMETICS"].map(c=>el("option",{value:c,text:categoryLabel(c)})));
+  cat.value=BL.cat;
+  const qty=el("input",{type:"number",min:"1",step:"1",value:"1",inputmode:"numeric"});
+  const batch=el("input",{autocomplete:"off"}),mfg=el("input",{type:"date"}),months=el("input",{type:"number",min:"1",inputmode:"numeric"}),exp=el("input",{type:"date"});
+  [mfg,months].forEach(i=>i.addEventListener("input",()=>{const x=expiryFrom(mfg.value,months.value);if(x)exp.value=x}));
+  const cosm=el("div",{class:"scan-extra"},fld("Batch *",batch),fld("MFG *",mfg),fld("Shelf life (months)",months),fld("Expiry * (auto)",exp));
+  function paint(){cosm.style.display=isCosmetics(cat.value)?"grid":"none"}
+  const sku=box("Scan EAN…",()=>{if(isCosmetics(cat.value))batch.focus();else{qty.focus();qty.select()}});
+  S.formDirty=()=>!!(sku.value||batch.value||mfg.value);
+  function add(){
+    const v=norm(sku.value),c=isCosmetics(cat.value);
+    if(!v){toast("Pehle EAN scan karein","err");sku.focus();return}
+    if(!/^[1-9]\d{0,4}$/.test(qty.value)){toast("Qty 1 se 99999 ke beech dalein","err");qty.value="1";qty.select();return}
+    if(c&&(!batch.value.trim()||!mfg.value||!exp.value||!life(mfg.value,exp.value))){toast("Cosmetics: sahi Batch, MFG aur Expiry dalein","err");return}
+    BL.rows.push({sku:v,category:cat.value,batch:c?batch.value.trim():"",mfg:c?mfg.value:"",life:c?num(months.value):0,exp:c?exp.value:"",qty:num(qty.value),ts:new Date().toISOString()});
+    blSave();render();
+    if(S.kbm==="none")setTimeout(()=>{const s=$("#blSku");if(s)openCamera(s)},80);
+  }
+  qty.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();add()}});
+  sku.id="blSku";
+  const total=BL.rows.reduce((a,x)=>a+x.qty,0);
+  host.append(el("h2",{text:"Bin "+BL.bin}),
+    el("div",{class:"card"},fld("Category",cat),el("div",{class:"lblrow"},el("span",{text:"EAN"}),kbButton(sku)),sku,cosm,fld("Qty",qty),
+      el("button",{type:"button",class:"btn hv",onclick:add},"Add qty")),
+    el("button",{type:"button",class:"btn ok block submit-big",async onclick(){
+      if(!BL.rows.length){toast("Is bin me koi entry nahi hai","err");return}
+      if(!(await uiConfirm({title:"Submit bin "+BL.bin+"?",body:fmt(total)+" pcs · "+BL.rows.length+" entries",ok:"Yes, submit bin",cancel:"Back",tone:"ok"})))return;
+      BL.outbox.push({submitId:uid(),bin:BL.bin,rows:BL.rows,userName:S.me.name,dev:DEV});
+      BL.bin="";BL.rows=[];blSave();toast("Bin submitted — next bin scan karein","good");render();flushBlind();
+    }},"✓ Submit bin"),
+    el("div",{class:"card"},el("h3",{text:fmt(total)+" pcs · "+BL.rows.length+" entries"}),
+      BL.rows.slice().reverse().map(x=>el("div",{class:"row",style:"justify-content:space-between;margin-bottom:6px"},
+        el("span",{class:"code",text:x.sku+" × "+x.qty+(x.exp?" · Exp "+x.exp:"")}),
+        el("button",{type:"button",class:"btn ghost xs",onclick(){BL.rows.splice(BL.rows.indexOf(x),1);blSave();render()}},"Delete")))),
+    BL.rows.length?null:el("button",{type:"button",class:"btn ghost",onclick(){BL.bin="";blSave();render()}},"Bin badlein"));
+  paint();setTimeout(()=>focusNoKb(sku),30);
+}
+
 function vScan(host,t){
+  if(camStop&&S.view!=="scan")camStop();
+  if(!can(S.mode))S.mode=can("reco")?"reco":"blind";
+  if(!S.activeShelf||S.mode==="blind")host.append(modePicker());
+  if(S.mode==="blind")return vBlind(host);
+  const waiting=unsent().length;
+  if(waiting)host.append(el("div",{class:"hint",style:"margin-bottom:8px",text:waiting+" submitted bin upload ho rahe hain (background me)"}));
   cycleControl(host,t);
   if(S.cfg.taskStatus==="COMPLETE"){
     host.append(el("div",{class:"banner",text:"This audit task is completed. Upload new bins to create the next task."}));
-    host.append(el("button",{class:"btn hv",onclick(){S.view="setup";render()}},"Upload New Bins"));
+    if(can("setup"))host.append(el("button",{class:"btn hv",onclick(){S.view="setup";render()}},"Upload New Bins"));
     return
   }
   if(!S.master.length){host.append(el("h2",{text:"Scan & count"}),noData("No count task loaded"));return}
   if(S.activeShelf) return scanShelf(host);
 
   host.append(el("h2",{text:"Scan a shelf"}));
-  host.append(modePicker());
   host.append(el("p",{class:"sub",text:"Scan or type the shelf code. A bin is locked to one user while it is open; a user can keep only one bin open at a time."}));
   const myBin=myOpenBin();
   if(myBin){
@@ -1699,14 +1820,14 @@ function vScan(host,t){
       else if(ls==="mine"||ls==="otherdev"){label="Resume"}
       else if(myBin&&myBin!==s.shelf){label="Finish bin "+myBin+" first";dis=true}
       card.append(
-        tapTwice("btn ghost sm","Delete",()=>deleteShelf(s.shelf),{disabled:s.done||S.cfg.taskStatus==="COMPLETE",
+        !isAdmin()?null:tapTwice("btn ghost sm","Delete",()=>deleteShelf(s.shelf),{disabled:s.done||S.cfg.taskStatus==="COMPLETE",
           title:s.done?"Reopen the shelf first":"",style:"float:right"}),
         el("div",{class:"id",text:s.shelf}),
-        el("div",{class:"mt",text:isBlind()?s.lines+" entries":s.skuCounted+"/"+s.skuTotal+" SKU · sys "+fmt(s.sysQty)}),
-        isBlind()?null:el("div",{class:"bar"},el("i",{class:s.state==="done"?"ok":s.state==="part"?"warn":"",style:"width:"+p+"%"})),
+        el("div",{class:"mt",text:s.skuCounted+"/"+s.skuTotal+" SKU · sys "+fmt(s.sysQty)}),
+        el("div",{class:"bar"},el("i",{class:s.state==="done"?"ok":s.state==="part"?"warn":"",style:"width:"+p+"%"})),
         el("div",{class:"ft"},
           el("span",{class:"tag "+(s.state==="done"?"ok":s.state==="part"?"warn":"idle"),text:s.state==="done"?"Completed":s.state==="part"?"In progress":"Pending"}),
-          s.lines?el("span",{class:"code",style:"color:var(--ink-2)",text:fmt(s.cntQty)+(s.done&&!isBlind()?" ("+sgn(s.diff)+")":"")}):null),
+          s.lines?el("span",{class:"code",style:"color:var(--ink-2)",text:fmt(s.cntQty)+(s.done?" ("+sgn(s.diff)+")":"")}):null),
         s.by?el("div",{class:"mt",style:"margin:5px 0 0",text:"by "+s.by}):null,
         (!s.done&&lk&&ls!=="none")?el("div",{class:"mt",style:"margin:5px 0 0",text:"🔒 "+(lk.byName||"locked")}):null,
         (!s.done&&isAdmin()&&lk&&lk.by!==S.me.id)?el("button",{class:"btn ghost xs",style:"margin-top:4px",async onclick(){
@@ -1752,7 +1873,7 @@ function scanShelf(host){
 
   host.append(el("div",{class:"row",style:"margin-bottom:10px"},
     el("button",{class:"btn ghost sm",onclick(){leaveShelf(shelf)}},"← All shelves"),
-    el("h2",{style:"margin:0",text:shelf}),el("span",{class:"category-badge",text:isBlind()?"Blind Scanning":categoryLabel(category)}),
+    el("h2",{style:"margin:0",text:shelf}),el("span",{class:"category-badge",text:categoryLabel(category)}),
     el("span",{class:"tag "+(locked?"ok":st.lines?"warn":"idle"),
       text:locked?"Completed":st.lines?"In progress":"Pending"}),
     locked&&st.sub?el("span",{class:"code muted",
@@ -1761,7 +1882,6 @@ function scanShelf(host){
   /* System / Physical / Variance stay on top so the user can check them before submitting */
   const tilesHost=el("div");
   const fillTiles=()=>{const s2=shelfStat(shelf);
-    if(isBlind()){tilesHost.replaceChildren(el("div",{class:"tiles"},tile("Physical counted",fmt(s2.cntQty),s2.lines+" entries","y")));return}
     tilesHost.replaceChildren(el("div",{class:"tiles"},
       tile("System qty",fmt(s2.sysQty),s2.skuTotal+" SKU on this shelf","b"),
       tile("Physical counted",fmt(s2.cntQty),s2.lines+" entries","y"),
@@ -1786,7 +1906,7 @@ function scanShelf(host){
   }
   const readOnly=locked||ls!=="mine";
   const linesHost=el("div"),reconHost=el("div");
-  const heavy=()=>{const s2=shelfStat(shelf);linesHost.replaceChildren(shelfLineTable(shelf,readOnly));if(!isBlind())reconHost.replaceChildren(shelfRecon(shelf,s2,readOnly))};
+  const heavy=()=>{const s2=shelfStat(shelf);linesHost.replaceChildren(shelfLineTable(shelf,readOnly));reconHost.replaceChildren(shelfRecon(shelf,s2,readOnly))};
   heavy();host.append(linesHost,reconHost);
   if(!readOnly){S._heavy=heavy;S._fast=()=>{fillTiles();if(S._entryFast)S._entryFast()}}
 }
@@ -1819,37 +1939,17 @@ async function submitShelf(shelf){
       el("div",{style:st.diff?"border-color:var(--bad-line);color:var(--bad)":""},el("b",{text:sgn(st.diff)}),el("span",{text:"Variance"}))),
     el("div",{text:"SKU counted "+st.skuCounted+" / "+st.skuTotal+(st.extraSku?" · "+st.extraSku+" extra SKU":"")}),
     pend?el("div",{style:"color:var(--bad);margin-top:6px",text:pend+" SKU not counted — they will be reported short."}):null,
-    el("div",{class:"hint",text:"Submit pe data Google Sheet me jayega (internet chahiye). Server confirm karega, uske baad bin lock hoga."}));
-  const blindBody=el("div",{text:"Total counted: "+fmt(st.cntQty)+" pcs · "+st.lines+" entries"});
-  if(!(await uiConfirm({title:"Submit bin "+shelf+"?",body:isBlind()?blindBody:body,ok:"Yes, submit bin",cancel:"No, go back",tone:"ok"})))return;
+    el("div",{class:"hint",text:"Submit ke baad data background me Google Sheet me jayega. Aap turant next bin scan kar sakte hain."}));
+  if(!(await uiConfirm({title:"Submit bin "+shelf+"?",body,ok:"Yes, submit bin",cancel:"No, go back",tone:"ok"})))return;
   clearTimeout(S._hvT);
   S.shelfDone[shelf]={by:S.me.id,byName:S.me.name,at:new Date().toISOString()};
-  save("state");
-  let r={ok:true},confirmed=null;
-  if(cloudReady()){
-    const close=uiBusy("Uploading bin "+shelf+" to Google Sheet…");
-    try{
-      for(let i=0;i<3;i++){
-        await waitSync();
-        r=await syncOnce({manual:true,force:true,shelf:shelf,timeout:60000,noRender:true});
-        if(!r.queued)break;
-      }
-    }finally{close()}
-    const exp=r.sentAck,got=r.ack&&r.ack[shelf];
-    if(r.ok&&!r.queued&&!(r.rejectedOps&&r.rejectedOps.indexOf(shelf)>=0)&&!r.rejected){
-      if(exp&&exp.n>0&&(!got||got.n!==exp.n||got.q!==exp.q)){r={ok:false,error:"server count mismatch (sent "+exp.q+" pcs, server stored "+(got?got.q:0)+")"}}
-      else confirmed=got||exp||null;
-    }
-  }
-  const rejected=(r.rejectedOps&&r.rejectedOps.indexOf(shelf)>=0)||r.rejected;
-  if(!r.ok||r.queued||rejected){
-    delete S.shelfDone[shelf];save("state");
-    toast(rejected?"Submit rejected — bin is locked by another user. Your scans are safe on this device; ask the admin.":"Submit NAHI hua ("+(r.error||"internet / server problem")+"). Scans is device me safe hain — internet aane par dobara Submit dabayein.","err");
-    render();return}
+  lineRows(shelf).forEach(l=>S.sync.dirtyIds.add(String(l.id)));
+  save("state");snapSync();
   if(S.cfg.shelfLocks)delete S.cfg.shelfLocks[shelf];
   const finished=autoCompleteTask();
-  toast(finished?"All bins completed. Audit task is automatically closed.":"Bin "+shelf+" submitted"+(confirmed?" · server confirmed "+fmt(confirmed.q)+" pcs in "+confirmed.n+" entries":""),"good");
+  toast(finished?"All bins completed. Data background me upload ho raha hai.":"Bin "+shelf+" submitted — next bin scan karein","good");
   S.activeShelf=null;S.editId=null;S.scanLog=[];S._lastSku="";render();window.scrollTo({top:0});
+  queuePush(50);
 }
 
 function lineById(id){return S.idx.lineKey.get(String(id))||S.lines.find(x=>String(x.id)===String(id))}
@@ -1917,7 +2017,7 @@ function shelfLineTable(shelf,locked){
         el("button",{type:"button",class:"btn ghost xs",style:"margin-right:4px",onclick(){editScanLine(l.id)}},"Edit"),
         el("button",{type:"button",class:"btn ghost xs",onclick(){deleteScanLine(l.id)}},"Delete")
       ] : el("span",{class:"muted",text:"—"})),
-      el("td",{class:"code"},l.sku,l.extra&&!isBlind()?el("span",{class:"tag extra",style:"margin-left:5px",text:"excess"}):null,l.nonNum&&!isBlind()?el("span",{class:"tag nn",style:"margin-left:5px",text:"non-numeric"}):null),
+      el("td",{class:"code"},l.sku,l.extra?el("span",{class:"tag extra",style:"margin-left:5px",text:"excess"}):null,l.nonNum?el("span",{class:"tag nn",style:"margin-left:5px",text:"non-numeric"}):null),
       el("td",{text:l.seller||sellerOf(shelf,l.sku)||"—"}),
       el("td",{text:desc||"—"}),
       el("td",{},el("span",{class:"category-badge",text:categoryLabel(cat)})),
@@ -1948,8 +2048,8 @@ function entryRow(shelf,skuIdx){
   targetRows.forEach(r=>target.set(r.sku,(target.get(r.sku)||0)+num(r.qty)));
   const counted=sku=>categoryScanCount(shelf,sku);
   card.append(el("div",{class:"mode-banner"},
-    el("div",{},el("strong",{text:isBlind()?"Blind scanning — scan, qty, submit":"SKU-based scanning — saved on this device"}),
-      el("div",{class:"hint",text:isBlind()?"Har entry turant Google Sheet me jati hai. Internet na ho to device me save rahegi aur baad me upload hogi.":"Internet is not used while scanning. Everything uploads to Google Sheet only when you press Submit."})),
+    el("div",{},el("strong",{text:"SKU-based scanning — saved on this device"}),
+      el("div",{class:"hint",text:"Internet is not used while scanning. Everything uploads to Google Sheet only when you press Submit."})),
     el("span",{class:"category-badge",text:"SKU Category"})));
 
   const sticky=el("div",{class:"scan-sticky"});
@@ -1959,8 +2059,10 @@ function entryRow(shelf,skuIdx){
   const extraWrap=el("div",{class:"scan-extra",style:"display:none"});
   const batch=el("input",{placeholder:"Batch",autocomplete:"off"});kbAttrs(batch,"text");
   const mfg=el("input",{type:"date"}),exp=el("input",{type:"date"});
-  const qty=el("input",{type:"number",min:"1",step:"1",value:"1",inputmode:"numeric"});if(!isBlind())kbAttrs(qty,"numeric");
-  const catOf=v=>(isBlind()&&S.blindCat)||skuCategory(shelf,v);
+  const qty=el("input",{type:"number",min:"1",step:"1",value:"1"});kbAttrs(qty,"numeric");
+  const months=el("input",{type:"number",min:"1",step:"1",inputmode:"numeric",placeholder:"Months"});
+  const fillExp=()=>{const x=expiryFrom(mfg.value,months.value);if(x)exp.value=x};
+  [mfg,months].forEach(i=>i.addEventListener("input",()=>{fillExp();paint()}));
   const mode=el("div",{class:"hint",style:"min-height:20px"});
   const status=el("div",{class:"scan-status idle",text:"Ready — scan the first SKU."});
   const logHost=el("div",{class:"scan-log"});
@@ -1970,7 +2072,8 @@ function entryRow(shelf,skuIdx){
   extraWrap.append(
     el("label",{class:"f"},el("span",{text:"Batch *"}),batch),
     el("label",{class:"f"},el("span",{text:"MFG *"}),mfg),
-    el("label",{class:"f"},el("span",{text:"Expiry *"}),exp),
+    el("label",{class:"f"},el("span",{text:"Shelf life (months)"}),months),
+    el("label",{class:"f"},el("span",{text:"Expiry * (auto)"}),exp),
     el("label",{class:"f"},el("span",{text:"Qty *"}),qty));
   const kb=kbButton(()=>sku,()=>{addKb.style.display=S.kb?"":"none"});
   sticky.append(strip,el("div",{class:"lblrow"},el("span",{text:"SKU / EAN"}),kb),sku,extraWrap,
@@ -1980,13 +2083,12 @@ function entryRow(shelf,skuIdx){
   /* SUBMIT sits directly under the scan box */
   card.append(el("div",{class:"submit-wrap"},
     el("button",{type:"button",class:"btn ok block submit-big",onclick(){submitShelf(shelf)}},"✓ Submit bin "+shelf),
-    el("div",{class:"hint",text:isBlind()?"Bin ki ginti poori hone par Submit karke bin close karein.":"Check System / Physical / Variance, then Submit. Data goes to Google Sheet now, and the server confirms the pcs."})));
+    el("div",{class:"hint",text:"Check System / Physical / Variance, then Submit. Data goes to Google Sheet now, and the server confirms the pcs."})));
 
   /* ---- live strip + pending SKU list: rebuilt after every scan (cheap) ---- */
   function pendingInfoNow(){let ps=0,pp=0;target.forEach((q,c)=>{const g=counted(c);if(g<q){ps++;pp+=q-g}});return{ps,pp}}
   function fillStrip(){
     const s2=shelfStat(shelf),pi=pendingInfoNow();
-    if(isBlind()){strip.replaceChildren(el("span",{},"Counted ",el("b",{text:fmt(s2.cntQty)})));return}
     strip.replaceChildren(
       el("span",{},"Physical ",el("b",{text:fmt(s2.cntQty)})," / System ",el("b",{text:fmt(s2.sysQty)})),
       el("span",{class:"var "+(s2.diff===0?"ok":s2.diff>0?"warn":"bad")},"Variance ",el("b",{text:sgn(s2.diff)})),
@@ -1996,7 +2098,6 @@ function entryRow(shelf,skuIdx){
   const progHost=el("div",{class:"card",style:"margin-top:10px;padding:10px"});
   card.append(progHost);
   function fillProgress(){
-    if(isBlind()){progHost.style.display="none";return}
     const pf=S.pf||"pending";
     const rows=[];
     target.forEach((q,c)=>{const g=counted(c);rows.push({sku:c,q,g,d:g-q,extra:false})});
@@ -2037,18 +2138,14 @@ function entryRow(shelf,skuIdx){
   let autoTimer=null,gating=false,okFor="",okFlags=null;
   const cleanCode=()=>norm(String(sku.value).replace(/[\u0000-\u001F\u007F]/g,""));
   S.formDirty=()=>!!(sku.value||batch.value||mfg.value||exp.value||gating);
-  function resetForm(){clearTimeout(autoTimer);sku.value="";batch.value="";mfg.value="";exp.value="";qty.value="1";okFor="";okFlags=null;
+  function resetForm(){clearTimeout(autoTimer);sku.value="";batch.value="";mfg.value="";exp.value="";months.value="";qty.value="1";okFor="";okFlags=null;
     extraWrap.style.display="none";add.style.display="none"}
   function paint(){
-    const v=cleanCode(), sys=target.get(v)||0, cat=v?catOf(v):"";
+    const v=cleanCode(), sys=target.get(v)||0, cat=v?skuCategory(shelf,v):"";
     if(!v){mode.className="hint";mode.textContent="";extraWrap.style.display="none";add.style.display="none";return}
     const desc=(skuIdx.get(v)||{}).desc||"";
-    const sysNote=sys||isBlind()?"":"Not in this bin's uploaded list — you will be asked to confirm it as excess.";
-    [batch,mfg,exp].forEach(i=>i.parentNode.style.display=isCosmetics(cat)?"":"none");
-    if(isBlind()&&!isCosmetics(cat)){
-      mode.className="hint ok";mode.textContent=(desc?desc+" · ":"")+categoryLabel(cat)+" — qty dalein, phir Enter ya Submit qty.";
-      extraWrap.style.display="grid";add.style.display="inline-flex";add.disabled=false;add.textContent="Submit qty";return;
-    }
+    const sl=(skuIdx.get(v)||{}).life;if(sl&&!months.value){months.value=sl;fillExp()}
+    const sysNote=sys?"":"Not in this bin's uploaded list — you will be asked to confirm it as excess.";
     if(isCosmetics(cat)){
       mode.className="hint ok";mode.textContent=(desc?desc+" · ":"")+"Cosmetics — Batch, MFG, Expiry and Qty are mandatory. "+sysNote;
       extraWrap.style.display="grid";add.style.display="inline-flex";
@@ -2066,7 +2163,7 @@ function entryRow(shelf,skuIdx){
     const inBin=target.has(v), numeric=/^[0-9]+$/.test(v), flags={}, why=[];
     if(!inBin){flags.extra=true;why.push("Yeh SKU / EAN is bin "+shelf+" ki uploaded list me nahi hai.")}
     if(!numeric&&!inBin){flags.nonNum=true;why.push("Code numeric nahi hai (EAN me sirf digits 0-9 hote hain) — scanner ne galat character padha ho sakta hai.")}
-    if(!why.length||isBlind())return flags;
+    if(!why.length)return flags;
     if(okFor===v)return okFlags;
     gating=true;sku.blur();
     const ok=await uiConfirm({title:flags.extra?"Excess scan — confirm karein":"Non-numeric code — confirm karein",
@@ -2080,8 +2177,7 @@ function entryRow(shelf,skuIdx){
   async function handleEnter(){
     clearTimeout(autoTimer);if(gating)return;paint();
     const v=cleanCode();if(!v)return;
-    if(isBlind()&&!isCosmetics(catOf(v))){qty.focus();qty.select();return}
-    if(isCosmetics(catOf(v))){
+    if(isCosmetics(skuCategory(shelf,v))){
       const f=await gate(v);
       if(!f){note("bad","Discarded (not saved): "+v,v,"discarded");resetForm();focusNoKb(sku);hideKb();return}
       paint();focusNoKb(batch);
@@ -2093,8 +2189,7 @@ function entryRow(shelf,skuIdx){
     if(S.kb)return;
     autoTimer=setTimeout(()=>{
       const v=cleanCode(); if(!v||gating||v.length<6)return;
-      if(isBlind())return handleEnter();
-      if(isCosmetics(catOf(v)))return;
+      if(isCosmetics(skuCategory(shelf,v)))return;
       commit();
     },700);
   }
@@ -2102,7 +2197,8 @@ function entryRow(shelf,skuIdx){
   batch.addEventListener("input",paint);mfg.addEventListener("input",paint);exp.addEventListener("input",paint);qty.addEventListener("input",paint);
   sku.addEventListener("keydown",e=>{if(e.key!=="Enter")return;e.preventDefault();handleEnter()});
   batch.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();mfg.focus()}});
-  mfg.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();exp.focus()}});
+  mfg.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();months.focus()}});
+  months.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();exp.focus()}});
   exp.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();qty.focus();qty.select()}});
   qty.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit()}});
   /* tapping the SKU box never opens the soft keyboard unless Keyboard is ON (scanner keeps typing into the focused box) */
@@ -2112,15 +2208,13 @@ function entryRow(shelf,skuIdx){
     if(gating)return;
     const v=cleanCode(); if(!v){toast("Scan SKU first","err");focusNoKb(sku);return}
     if(!lockOk(shelf)){note("bad","NOT SAVED — bin lock is missing. Lock the bin again.",v,"blocked");resetForm();render();return}
-    const cat=catOf(v);
-    /* a barcode scanned into the qty box must never be saved as a quantity */
-    if(isBlind()&&!/^[1-9]\d{0,4}$/.test(qty.value)){toast("Qty sahi dalein (1-99999). Agla EAN qty box me to scan nahi hua?","err");qty.value="1";qty.focus();qty.select();return}
+    const cat=skuCategory(shelf,v);
     let q=1;
     if(isCosmetics(cat)){
       if(!batch.value.trim()||!mfg.value||!exp.value){toast("Batch, MFG and Expiry are compulsory for Cosmetics","err");return}
       if(!life(mfg.value,exp.value)){toast("Expiry must be after MFG date","err");return}
+      q=Math.max(1,Math.floor(num(qty.value))||1);
     }
-    if(isBlind()||isCosmetics(cat))q=Math.max(1,Math.floor(num(qty.value))||1);
     const flags=await gate(v);
     if(!flags){note("bad","Discarded (not saved): "+v,v,"discarded");resetForm();focusNoKb(sku);hideKb();return}
     try{
@@ -2129,12 +2223,11 @@ function entryRow(shelf,skuIdx){
     resetForm();
     S._lastSku=v;
     const got=counted(v),sys=target.get(v)||0;
-    if(isBlind()){note("ok","✓ +"+fmt(q)+"  "+v,v,"+"+fmt(q));queuePush(300)}else
     note(flags.extra?"warn":"ok",(flags.extra?"EXCESS +":"✓ +")+fmt(q)+"  "+v+(sys?"  →  "+fmt(got)+" / "+fmt(sys):"  →  "+fmt(got)+" (not in upload)"),v,"+"+fmt(q)+(sys?" ("+fmt(got)+"/"+fmt(sys)+")":" excess"));
     /* fast part now, heavy tables a moment later - the SKU box itself is never rebuilt, so the next scan cannot be lost */
     if(S._fast)S._fast();
     clearTimeout(S._hvT);S._hvT=setTimeout(()=>{if(S._heavy)S._heavy()},500);
-    if(!isBlind())scanChip();
+    scanChip();
     focusNoKb(sku);hideKb();
   }
   /* Scanner keystrokes must never be lost: if focus slipped off the SKU box, keys are collected here and handed over on Enter. */
@@ -2149,7 +2242,7 @@ function entryRow(shelf,skuIdx){
   document.addEventListener("keydown",S._kd,true);
   sku.addEventListener("blur",()=>{if(S.kb)return;setTimeout(()=>{if(MODAL_OPEN===0&&!gating&&sku.isConnected&&(!document.activeElement||document.activeElement===document.body))focusNoKb(sku)},150)});
   setTimeout(()=>{focusNoKb(sku);hideKb()},40);
-  if(!isBlind())scanChip();
+  scanChip();
   return card;
 }
 
@@ -2740,6 +2833,13 @@ function vUsers(host){
           const r=await uiForm({title:"Reset password — "+usr.name,fields:[{key:"pw",label:"New password (min 4 characters)",type:"password"}],ok:"Reset",validate:o=>String(o.pw).length<4?"Too short":""});
           if(!r)return;
           usr.h=await hash(r.pw);save("users");toast("Password reset","good")}},"Reset password"),
+        usr.role!=="admin"?el("button",{class:"btn ghost xs",style:"margin-right:4px",async onclick(){
+          const have=rightsOf(usr),boxes=RIGHTS.filter(x=>x[0]!=="scan").map(x=>{const c=el("input",{type:"checkbox"});c.checked=have.indexOf(x[0])>=0;return{k:x[0],c,row:el("label",{style:"display:flex;gap:8px;padding:5px 0"},c,x[1])}});
+          if(!(await uiConfirm({title:"Rights — "+usr.name,body:el("div",{},el("div",{class:"hint",text:"Scan screen hamesha milegi."}),boxes.map(b=>b.row)),ok:"Save rights",tone:"ok"})))return;
+          const sel=boxes.filter(b=>b.c.checked).map(b=>b.k);
+          if(sel.indexOf("blind")<0&&sel.indexOf("reco")<0){toast("Kam se kam ek scan type select karein","err");return}
+          const u2=S.users.find(x=>x.id===usr.id);if(!u2)return;
+          u2.rights=["scan",...sel];save("users");queuePush(100);toast("Rights saved","good");render()}},"Rights"):null,
         usr.id!==S.me.id?el("button",{class:"btn ghost xs",style:"margin-right:4px",onclick(){
           usr.role=usr.role==="admin"?"operator":"admin";save("users");
           toast(usr.name+" is now "+usr.role);render()}},
