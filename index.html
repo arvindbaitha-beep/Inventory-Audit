@@ -433,6 +433,8 @@ const num=v=>{const n=parseFloat(String(v==null?"":v).replace(/[, ]/g,""));retur
 const fmt=n=>{const r=Math.round(n*1000)/1000;return r.toLocaleString("en-IN",{maximumFractionDigits:3})};
 const sgn=n=>(n>0?"+":"")+fmt(n);
 const norm=s=>String(s==null?"":s).trim().toUpperCase();
+const isBinCode=v=>/^[A-Z]/.test(v);   // bins always start with a letter, an EAN never does
+function wrongBin(i){toast("Wrong Bin scanned: "+i.value+" — bin letter se start hota hai (jaise A100)","err");try{navigator.vibrate&&navigator.vibrate([200,80,200])}catch(e){}i.value="";focusNoKb(i)}
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 const initials=n=>String(n||"?").trim().split(/\s+/).slice(0,2).map(w=>w[0]).join("").toUpperCase();
 /* Local date-time for reports: 2026-10-02 15:21:27 (device time zone). ISO "Z" strings are UTC and showed 5h30m behind in IST. */
@@ -476,8 +478,26 @@ function hideKb(){if(S.kb)return;try{if(navigator.virtualKeyboard&&navigator.vir
    not to pop the keyboard up by itself. Mode B additionally sets inputmode=none (hides the keyboard harder, but a few scanners cannot type then). */
 function kbAttrs(i,kind){i.dataset.kbkind=kind||"text";
   if(S.kb){i.setAttribute("inputmode",kind==="numeric"?"numeric":"text");i.setAttribute("virtualkeyboardpolicy","auto")}
-  else{if(S.kbm==="none")i.setAttribute("inputmode","none");else i.removeAttribute("inputmode");i.setAttribute("virtualkeyboardpolicy","manual")}
+  else{i.removeAttribute("inputmode");i.setAttribute("virtualkeyboardpolicy","manual")}
   return i}
+/* Keyboard OFF = scanner input. Works without tapping the box first, and with scanners that send Enter, Tab or nothing. */
+let wedgeT=null;
+const pressEnter=i=>i.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}));
+const scanIdle=()=>S.kb||!S.me||S.view!=="scan"||MODAL_OPEN>0||camStop;
+document.addEventListener("keydown",e=>{
+  if(e.key==="Enter")clearTimeout(wedgeT);
+  if(scanIdle()||e.ctrlKey||e.altKey||e.metaKey)return;
+  const box=document.querySelector("[data-scan]");if(!box)return;
+  const t=e.target;
+  if(t===box){
+    if(e.key!=="Enter"&&(e.keyCode===13||(e.key==="Tab"&&box.value))){e.preventDefault();pressEnter(box)}
+  }else if(!/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)&&e.key&&e.key.length===1&&e.key!==" ")focusNoKb(box);
+},true);
+document.addEventListener("input",e=>{
+  const i=e.target;if(!i.dataset||!i.dataset.scan||S.kb)return;
+  clearTimeout(wedgeT);const v=i.value;
+  wedgeT=setTimeout(()=>{if(!scanIdle()&&i.isConnected&&v.length>=3&&i.value===v)pressEnter(i)},600);
+},true);
 function kbButton(focusEl,onChange){
   const wrap=el("span",{class:"kbgrp"});
   const b=el("button",{type:"button",class:"btn ghost sm kbtog"+(S.kb?" on":""),title:"Open / close the on-screen keyboard"},kbLabel());
@@ -728,7 +748,7 @@ function loadSync(){try{const o=JSON.parse(localStorage.getItem(SYNC_LS)||"null"
   S.sync.doneSnap=o.ds||{};S.sync.userSnap=o.us||{};S.sync.cfgSnap=o.cs||""}catch(e){}}
 /* While a bin is open for scanning, NOTHING goes over the internet: scans are saved on the device and uploaded by Submit only. */
 const unsent=()=>Object.keys(S.shelfDone).filter(k=>S.sync.doneSnap[k]!==JSON.stringify(S.shelfDone[k]));
-function syncPaused(){return !!(!unsent().length&&S.view==="scan"&&S.activeShelf&&S.me&&S.cfg.taskStatus!=="COMPLETE"&&!S.shelfDone[S.activeShelf]&&lockState(S.activeShelf)==="mine")}
+function syncPaused(){return !!(!unsent().length&&S.view==="scan"&&S.mode==="blind")||!!(!unsent().length&&S.view==="scan"&&S.activeShelf&&S.me&&S.cfg.taskStatus!=="COMPLETE"&&!S.shelfDone[S.activeShelf]&&lockState(S.activeShelf)==="mine")}
 function scanChip(){if(!S.activeShelf)return;const n=lineRows(S.activeShelf).reduce((a,l)=>a+num(l.qty),0);cloudChip("📦 "+fmt(n)+" pcs saved on device · uploads on Submit","live")}
 function cloudReady(){return !SANDBOX&&/^https:\/\/script\.google(usercontent)?\.com\//.test(String(S.cloud.url||"").trim())&&!!S.cloud.key}
 function cloudChip(txt,cls){const c=$("#cloudChip");if(!c)return;
@@ -1698,21 +1718,37 @@ async function flushBlind(){
   blBusy=true;
   try{while(BL.outbox.length){
     await cloudCall(Object.assign({key:S.cloud.key,action:"blindSubmit"},BL.outbox[0]),null,60000);
-    BL.outbox.shift();blSave();blErr="";
+    BL.outbox.shift();blSave();blErr="";blShow();
   }}catch(e){blErr=e.message||"Upload failed"}
-  finally{blBusy=false;const n=$("#blPend");if(n)n.textContent=blStatus()}
+  finally{blBusy=false;blShow()}
 }
-function blStatus(){return BL.outbox.length?BL.outbox.length+" bin upload baaki"+(blErr?" — "+blErr:""):"Sab submitted bins Google Sheet me save hain"}
+function blStatus(){
+  if(!BL.outbox.length)return"✓ Sab submitted bins Google Sheet me save hain";
+  const why=/Unknown POST action/.test(blErr)?"Google par purana Code.gs chal raha hai. Apps Script me naya code paste karke New version deploy karein.":!cloudReady()?"Google Sheet link nahi hai":blErr;
+  return"⚠ "+BL.outbox.length+" bin abhi Sheet me nahi gaye (device me safe hain)"+(why?" — "+why:"")}
+function blShow(){const n=$("#blPend");if(n){n.textContent=blStatus();n.className=BL.outbox.length&&blErr?"banner w":"hint"}}
+const blHistory=()=>{try{return JSON.parse(localStorage.getItem("wms.blindDone"))||[]}catch(e){return[]}};
+function blKeep(batch){try{const h=blHistory();h.push(batch);localStorage.setItem("wms.blindDone",JSON.stringify(h))}catch(e){}}
+function blDownload(){
+  const q=x=>'"'+String(x==null?"":x).replace(/"/g,'""')+'"';
+  const rows=[["Bin","EAN","Category","Batch","MFG","Expiry","Qty","User","Scanned At"]];
+  blHistory().forEach(h=>h.rows.forEach(r=>rows.push([h.bin,'\t'+r.sku,r.category,r.batch,r.mfg,r.exp,r.qty,h.userName,r.ts])));
+  if(rows.length<2){toast("Abhi koi submitted bin nahi hai","err");return}
+  const a=el("a",{href:URL.createObjectURL(new Blob(["\ufeff"+rows.map(r=>r.map(q).join(",")).join("\n")],{type:"text/csv"})),download:"blind-scan-backup.csv"});
+  document.body.append(a);a.click();a.remove()}
 setInterval(flushBlind,10000);
 window.addEventListener("online",flushBlind);
 function vBlind(host){
   S.formDirty=null;
-  host.append(el("div",{class:"hint",id:"blPend",style:"margin-bottom:8px",text:blStatus()}));
+  host.append(el("div",{id:"blPend",style:"margin-bottom:8px"}),el("div",{class:"row",style:"margin-bottom:8px"},
+    el("button",{type:"button",class:"btn ghost sm",onclick(){blErr="";flushBlind();toast("Upload try ho raha hai")}},"Upload now"),
+    el("button",{type:"button",class:"btn ghost sm",onclick:blDownload},"Download backup")));
+  setTimeout(blShow,0);
   const box=(ph,onEnter)=>{const i=el("input",{class:"big",type:"text",placeholder:ph,autocomplete:"off",autocapitalize:"characters",spellcheck:"false",
-    onkeydown(e){if(e.key==="Enter"){e.preventDefault();const v=norm(i.value);if(v)onEnter(v,i)}}});kbAttrs(i,"text");return i};
+    onkeydown(e){if(e.key==="Enter"){e.preventDefault();const v=norm(i.value);if(v)onEnter(v,i)}}});kbAttrs(i,"text");i.dataset.scan="1";return i};
   const okBtn=(label,i)=>el("button",{type:"button",class:"btn hv",style:"margin-top:8px",onclick(){i.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter"}))}},label);
   if(!BL.bin){
-    const bin=box("Scan bin barcode…",v=>{BL.bin=v;BL.rows=[];blSave();render()});
+    const bin=box("Scan bin barcode…",(v,i)=>{if(!isBinCode(v))return wrongBin(i);BL.bin=v;BL.rows=[];blSave();render()});
     host.append(el("div",{class:"card"},el("div",{class:"lblrow"},el("span",{text:"Bin scan"}),kbButton(bin)),bin,okBtn("Open bin",bin)));
     setTimeout(()=>focusNoKb(bin),30);return;
   }
@@ -1724,7 +1760,8 @@ function vBlind(host){
   [mfg,months].forEach(i=>i.addEventListener("input",()=>{const x=expiryFrom(mfg.value,months.value);if(x)exp.value=x}));
   const cosm=el("div",{class:"scan-extra"},fld("Batch *",batch),fld("MFG *",mfg),fld("Shelf life (months)",months),fld("Expiry * (auto)",exp));
   function paint(){cosm.style.display=isCosmetics(cat.value)?"grid":"none"}
-  const sku=box("Scan EAN…",()=>{if(isCosmetics(cat.value))batch.focus();else{qty.focus();qty.select()}});
+  let eanAt=0;
+  const sku=box("Scan EAN…",()=>{eanAt=Date.now();if(isCosmetics(cat.value))batch.focus();else{qty.focus();qty.select()}});
   S.formDirty=()=>!!(sku.value||batch.value||mfg.value);
   function add(){
     const v=norm(sku.value),c=isCosmetics(cat.value);
@@ -1732,26 +1769,32 @@ function vBlind(host){
     if(!/^[1-9]\d{0,4}$/.test(qty.value)){toast("Qty 1 se 99999 ke beech dalein","err");qty.value="1";qty.select();return}
     if(c&&(!batch.value.trim()||!mfg.value||!exp.value||!life(mfg.value,exp.value))){toast("Cosmetics: sahi Batch, MFG aur Expiry dalein","err");return}
     BL.rows.push({sku:v,category:cat.value,batch:c?batch.value.trim():"",mfg:c?mfg.value:"",life:c?num(months.value):0,exp:c?exp.value:"",qty:num(qty.value),ts:new Date().toISOString()});
-    blSave();render();
-    if(S.kbm==="none")setTimeout(()=>{const s=$("#blSku");if(s)openCamera(s)},80);
+    blSave();sku.value=batch.value=mfg.value=months.value=exp.value="";qty.value="1";paintList();focusNoKb(sku);
+    toast("✓ Saved: "+v+" × "+BL.rows[BL.rows.length-1].qty,"good");
+    if(S.kbm==="none")setTimeout(()=>openCamera(sku),80);
   }
-  qty.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();add()}});
-  sku.id="blSku";
-  const total=BL.rows.reduce((a,x)=>a+x.qty,0);
+  /* a scanner that sends Enter twice must not save qty 1 by itself */
+  qty.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();if(Date.now()-eanAt>350)add()}});
+  const listHost=el("div",{class:"card"});
+  const sum=()=>BL.rows.reduce((a,x)=>a+x.qty,0);
+  function paintList(){
+    listHost.replaceChildren(el("h3",{text:fmt(sum())+" pcs · "+BL.rows.length+" entries"+(BL.rows.length>30?" (last 30)":"")}),
+      ...BL.rows.slice(-30).reverse().map(x=>el("div",{class:"row",style:"justify-content:space-between;margin-bottom:6px"},
+        el("span",{class:"code",text:x.sku+" × "+x.qty+(x.exp?" · Exp "+x.exp:"")}),
+        el("button",{type:"button",class:"btn ghost xs",onclick(){BL.rows.splice(BL.rows.indexOf(x),1);blSave();paintList()}},"Delete"))));
+  }
   host.append(el("h2",{text:"Bin "+BL.bin}),
     el("div",{class:"card"},fld("Category",cat),el("div",{class:"lblrow"},el("span",{text:"EAN"}),kbButton(sku)),sku,cosm,fld("Qty",qty),
       el("button",{type:"button",class:"btn hv",onclick:add},"Add qty")),
     el("button",{type:"button",class:"btn ok block submit-big",async onclick(){
       if(!BL.rows.length){toast("Is bin me koi entry nahi hai","err");return}
-      if(!(await uiConfirm({title:"Submit bin "+BL.bin+"?",body:fmt(total)+" pcs · "+BL.rows.length+" entries",ok:"Yes, submit bin",cancel:"Back",tone:"ok"})))return;
-      BL.outbox.push({submitId:uid(),bin:BL.bin,rows:BL.rows,userName:S.me.name,dev:DEV});
+      if(!(await uiConfirm({title:"Submit bin "+BL.bin+"?",body:fmt(sum())+" pcs · "+BL.rows.length+" entries",ok:"Yes, submit bin",cancel:"Back",tone:"ok"})))return;
+      const batchOut={submitId:uid(),bin:BL.bin,rows:BL.rows,userName:S.me.name,dev:DEV};BL.outbox.push(batchOut);blKeep(batchOut);
       BL.bin="";BL.rows=[];blSave();toast("Bin submitted — next bin scan karein","good");render();flushBlind();
     }},"✓ Submit bin"),
-    el("div",{class:"card"},el("h3",{text:fmt(total)+" pcs · "+BL.rows.length+" entries"}),
-      BL.rows.slice().reverse().map(x=>el("div",{class:"row",style:"justify-content:space-between;margin-bottom:6px"},
-        el("span",{class:"code",text:x.sku+" × "+x.qty+(x.exp?" · Exp "+x.exp:"")}),
-        el("button",{type:"button",class:"btn ghost xs",onclick(){BL.rows.splice(BL.rows.indexOf(x),1);blSave();render()}},"Delete")))),
-    BL.rows.length?null:el("button",{type:"button",class:"btn ghost",onclick(){BL.bin="";blSave();render()}},"Bin badlein"));
+    listHost,
+    el("button",{type:"button",class:"btn ghost",onclick(){if(BL.rows.length){toast("Pehle entries Submit ya Delete karein","err");return}BL.bin="";blSave();render()}},"Bin badlein"));
+  paintList();
   paint();setTimeout(()=>focusNoKb(sku),30);
 }
 
@@ -1788,12 +1831,13 @@ function vScan(host,t){
   const jump=el("input",{class:"big",type:"text",placeholder:"Scan shelf barcode…",autocomplete:"off",autocapitalize:"characters",
     onkeydown(e){if(e.key!=="Enter")return;e.preventDefault();
       const v=norm(jump.value);if(!v)return;
+      if(!isBinCode(v))return wrongBin(jump);
       const flat=x=>x.replace(/[^A-Z0-9]/g,"");
       const hit=t.stats.filter(s=>s.shelf===v)[0]||t.stats.filter(s=>flat(s.shelf)===flat(v))[0];
       if(!hit){toast("Shelf "+v+" is not in this count","err");jump.select();return}
       if(hit.done){toast("Shelf "+v+" is already completed and locked","err");jump.select();return}
       jump.value="";openShelf(hit.shelf)}});
-  kbAttrs(jump,"text");
+  kbAttrs(jump,"text");jump.dataset.scan="1";
   host.append(el("div",{class:"card"},el("div",{class:"lblrow"},el("span",{text:"Shelf scan"}),kbButton(jump)),jump));
   setTimeout(()=>focusNoKb(jump),30);
 
@@ -2055,7 +2099,7 @@ function entryRow(shelf,skuIdx){
   const sticky=el("div",{class:"scan-sticky"});
   const strip=el("div",{class:"live-strip"});
   const sku=el("input",{class:"big scan-input",placeholder:"Scan SKU / EAN…",autocomplete:"off",autocorrect:"off",autocapitalize:"characters",spellcheck:"false"});
-  kbAttrs(sku,"text");
+  kbAttrs(sku,"text");sku.dataset.scan="1";
   const extraWrap=el("div",{class:"scan-extra",style:"display:none"});
   const batch=el("input",{placeholder:"Batch",autocomplete:"off"});kbAttrs(batch,"text");
   const mfg=el("input",{type:"date"}),exp=el("input",{type:"date"});
