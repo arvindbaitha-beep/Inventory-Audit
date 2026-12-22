@@ -473,12 +473,12 @@ let MODAL_OPEN=0,LAST_TOUCH=0;
 function focusNoKb(i){if(!i)return;try{i.focus({preventScroll:true})}catch(e){try{i.focus()}catch(_){}}}
 function kbLabel(){return S.kb?"⌨ Keyboard ON":"⌨ Keyboard OFF"}
 const kbmLabel=()=>S.kbm==="none"?"B · Camera":"A · HHD / Scanner";
-function hideKb(){if(S.kb)return;try{if(navigator.virtualKeyboard&&navigator.virtualKeyboard.hide)navigator.virtualKeyboard.hide()}catch(e){}}
+function hideKb(){return;try{if(navigator.virtualKeyboard&&navigator.virtualKeyboard.hide)navigator.virtualKeyboard.hide()}catch(e){}}
 /* Keyboard OFF, mode A (default): the box is a normal text box (so every scanner type can write into it) but the browser is told
    not to pop the keyboard up by itself. Mode B additionally sets inputmode=none (hides the keyboard harder, but a few scanners cannot type then). */
 function kbAttrs(i,kind){i.dataset.kbkind=kind||"text";
   if(S.kb){i.setAttribute("inputmode",kind==="numeric"?"numeric":"text");i.setAttribute("virtualkeyboardpolicy","auto")}
-  else{i.removeAttribute("inputmode");i.setAttribute("virtualkeyboardpolicy","manual")}
+  else{i.setAttribute("inputmode",kind==="numeric"?"numeric":"text");i.setAttribute("virtualkeyboardpolicy","auto")}
   return i}
 /* Keyboard OFF = scanner input. Works without tapping the box first, and with scanners that send Enter, Tab or nothing. */
 let wedgeT=null;
@@ -1763,7 +1763,7 @@ function vBlind(host){
   let eanAt=0;
   const sku=box("Scan EAN…",()=>{eanAt=Date.now();if(isCosmetics(cat.value))batch.focus();else{qty.focus();qty.select()}});
   S.formDirty=()=>!!(sku.value||batch.value||mfg.value);
-  function add(){
+  function add(fromSubmit){
     const v=norm(sku.value),c=isCosmetics(cat.value);
     if(!v){toast("Pehle EAN scan karein","err");sku.focus();return}
     if(!/^[1-9]\d{0,4}$/.test(qty.value)){toast("Qty 1 se 99999 ke beech dalein","err");qty.value="1";qty.select();return}
@@ -1771,7 +1771,8 @@ function vBlind(host){
     BL.rows.push({sku:v,category:cat.value,batch:c?batch.value.trim():"",mfg:c?mfg.value:"",life:c?num(months.value):0,exp:c?exp.value:"",qty:num(qty.value),ts:new Date().toISOString()});
     blSave();sku.value=batch.value=mfg.value=months.value=exp.value="";qty.value="1";paintList();focusNoKb(sku);
     toast("✓ Saved: "+v+" × "+BL.rows[BL.rows.length-1].qty,"good");
-    if(S.kbm==="none")setTimeout(()=>openCamera(sku),80);
+    if(S.kbm==="none"&&fromSubmit!==true)setTimeout(()=>openCamera(sku),80);
+    return true;
   }
   /* a scanner that sends Enter twice must not save qty 1 by itself */
   qty.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();if(Date.now()-eanAt>350)add()}});
@@ -1785,9 +1786,10 @@ function vBlind(host){
   }
   host.append(el("h2",{text:"Bin "+BL.bin}),
     el("div",{class:"card"},fld("Category",cat),el("div",{class:"lblrow"},el("span",{text:"EAN"}),kbButton(sku)),sku,cosm,fld("Qty",qty),
-      el("button",{type:"button",class:"btn hv",onclick:add},"Add qty")),
+      el("button",{type:"button",class:"btn hv",onclick(){add()}},"Save EAN + qty")),
     el("button",{type:"button",class:"btn ok block submit-big",async onclick(){
-      if(!BL.rows.length){toast("Is bin me koi entry nahi hai","err");return}
+      if(norm(sku.value)&&!add(true))return;   // EAN and qty on screen count as an entry
+      if(!BL.rows.length){toast("Pehle EAN scan karke qty dalein","err");return}
       if(!(await uiConfirm({title:"Submit bin "+BL.bin+"?",body:fmt(sum())+" pcs · "+BL.rows.length+" entries",ok:"Yes, submit bin",cancel:"Back",tone:"ok"})))return;
       const batchOut={submitId:uid(),bin:BL.bin,rows:BL.rows,userName:S.me.name,dev:DEV};BL.outbox.push(batchOut);blKeep(batchOut);
       BL.bin="";BL.rows=[];blSave();toast("Bin submitted — next bin scan karein","good");render();flushBlind();
@@ -2246,7 +2248,7 @@ function entryRow(shelf,skuIdx){
   exp.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();qty.focus();qty.select()}});
   qty.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();commit()}});
   /* tapping the SKU box never opens the soft keyboard unless Keyboard is ON (scanner keeps typing into the focused box) */
-  ["touchstart","mousedown"].forEach(ev=>sku.addEventListener(ev,e=>{if(S.kb)return;e.preventDefault();focusNoKb(sku);hideKb()},{passive:false}));
+  
   async function commit(){
     clearTimeout(autoTimer);
     if(gating)return;
