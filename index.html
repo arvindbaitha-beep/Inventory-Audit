@@ -413,6 +413,24 @@ const S={
 S.kb=(()=>{try{return localStorage.getItem("wms.kb")==="1"}catch(e){return false}})();
 S.kbm=(()=>{try{return localStorage.getItem("wms.kbm")==="none"?"none":"compat"}catch(e){return"compat"}})();
 let DB=null, DL=null;
+/* Audit mode (per device): "reco" = scan against the uploaded stock, "blind" = count only */
+S.mode=(()=>{try{return localStorage.getItem("wms.mode")==="blind"?"blind":"reco"}catch(e){return"reco"}})();
+S.blindCat=(()=>{try{return localStorage.getItem("wms.blindCat")||""}catch(e){return""}})();
+const isBlind=()=>S.mode==="blind";
+function setPref(k,key,v){S[k]=v;try{localStorage.setItem(key,v)}catch(e){}render()}
+function modePicker(){
+  const seg=el("div",{class:"seg"});
+  [["blind","Blind Scanning"],["reco","Scanning with Reco"]].forEach(m=>seg.append(el("button",{type:"button","aria-pressed":String(S.mode===m[0]),onclick(){setPref("mode","wms.mode",m[0])}},m[1])));
+  const card=el("div",{class:"card"},el("h3",{text:"Audit mode"}),seg,
+    el("p",{class:"hint",text:isBlind()?"EAN scan karein, qty dalein aur submit karein. Har entry turant Google Sheet me jati hai. Short / excess nahi dikhega.":"System stock se milan hota hai. Data bin Submit karne par Google Sheet me jata hai."}));
+  if(isBlind()){
+    const sel=el("select",{onchange(e){setPref("blindCat","wms.blindCat",e.target.value)}},
+      [["","Upload file ke hisaab se"],["ELECTRONICS","Electronics"],["APPAREL","Apparel"],["COSMETICS","Cosmetics"]].map(c=>el("option",{value:c[0],text:c[1]})));
+    sel.value=S.blindCat;
+    card.append(el("label",{class:"f"},el("span",{text:"Category"}),sel));
+  }
+  return card;
+}
 let VER=0,_tot=null,_totV=-1;   // data version: totals() is cached until something changes
 const SANDBOX = !!(typeof window!=="undefined" && window.claude && window.claude.use);
 
@@ -684,7 +702,7 @@ function loadSync(){try{const o=JSON.parse(localStorage.getItem(SYNC_LS)||"null"
   S.sync.dirtyIds=new Set(o.d||[]);S.sync.deletedIds=new Set(o.x||[]);S.sync.tomb=new Set(o.t||[]);S.sync.rev=o.rev||0;S.sync.mver=o.mver||"";
   S.sync.doneSnap=o.ds||{};S.sync.userSnap=o.us||{};S.sync.cfgSnap=o.cs||""}catch(e){}}
 /* While a bin is open for scanning, NOTHING goes over the internet: scans are saved on the device and uploaded by Submit only. */
-function syncPaused(){return !!(S.view==="scan"&&S.activeShelf&&S.me&&S.cfg.taskStatus!=="COMPLETE"&&!S.shelfDone[S.activeShelf]&&lockState(S.activeShelf)==="mine")}
+function syncPaused(){return !!(!isBlind()&&S.view==="scan"&&S.activeShelf&&S.me&&S.cfg.taskStatus!=="COMPLETE"&&!S.shelfDone[S.activeShelf]&&lockState(S.activeShelf)==="mine")}
 function scanChip(){if(!S.activeShelf)return;const n=lineRows(S.activeShelf).reduce((a,l)=>a+num(l.qty),0);cloudChip("📦 "+fmt(n)+" pcs saved on device · uploads on Submit","live")}
 function cloudReady(){return !SANDBOX&&/^https:\/\/script\.google(usercontent)?\.com\//.test(String(S.cloud.url||"").trim())&&!!S.cloud.key}
 function cloudChip(txt,cls){const c=$("#cloudChip");if(!c)return;
@@ -696,7 +714,7 @@ function pendingInfo(o){
   o=o||{};
   const lines=[],seen=new Set();
   for(const id of S.sync.dirtyIds){if(S.sync.tomb.has(id))continue;const l=S.idx.lineKey.get(id);if(!l)continue;
-    if(!S.shelfDone[l.shelf]&&S.idx.masterShelf.has(l.shelf)&&l.shelf!==o.shelf)continue;   // bin not submitted yet: scans stay on the device
+    if(!S.shelfDone[l.shelf]&&S.idx.masterShelf.has(l.shelf)&&l.shelf!==o.shelf&&!l.live)continue;   // bin not submitted yet: scans stay on the device
     lines.push(l);seen.add(String(id))}
   if(o.shelf&&S.me){lineRows(o.shelf).forEach(l=>{const id=String(l.id);if(seen.has(id)||S.sync.tomb.has(id))return;
     if(isAdmin()||l.by===S.me.id||(l.userQty&&l.userQty[S.me.id]!=null)){lines.push(l);seen.add(id)}})}
@@ -705,7 +723,7 @@ function pendingInfo(o){
   const usersUp=S.users.filter(u=>S.sync.userSnap[u.id]!==JSON.stringify(u));
   const usersDel=Object.keys(S.sync.userSnap).filter(id=>!S.users.some(u=>u.id===id));
   const cfgPatch=(S.cfg.taskId&&settingsSig()!==S.sync.cfgSnap)?SETTING_KEYS.reduce((o,k)=>(o[k]=S.cfg[k],o),{}):null;
-  return{taskId:S.cfg.taskId||"",since:S.sync.rev,mver:S.sync.mver,lines,deletedIds:o.shelf?[...S.sync.deletedIds]:[],doneOps,usersUp,usersDel,cfgPatch,cver:CVER,dev:DEV,by:S.me?S.me.id:""};
+  return{taskId:S.cfg.taskId||"",since:S.sync.rev,mver:S.sync.mver,lines,deletedIds:(o.shelf||isBlind())?[...S.sync.deletedIds]:[],doneOps,usersUp,usersDel,cfgPatch,cver:CVER,dev:DEV,by:S.me?S.me.id:""};
 }
 const emptyPending=()=>({taskId:S.cfg.taskId||"",since:S.sync.rev,mver:S.sync.mver,lines:[],deletedIds:[],doneOps:{},usersUp:[],usersDel:[],cfgPatch:null,cver:CVER,dev:DEV,by:S.me?S.me.id:""});
 const hasPending=p=>!!(p.lines.length||p.deletedIds.length||Object.keys(p.doneOps).length||p.usersUp.length||p.usersDel.length||p.cfgPatch);
@@ -1046,7 +1064,7 @@ function renderBlocked(){
 /* data that the scan screen actually shows - a soft render is skipped when none of it changed (other users scanning other bins) */
 function activeSig(){
   const sh=S.activeShelf;
-  if(sh)return [lineRows(sh).map(l=>l.id+":"+l.qty+":"+(l.ts||"")).join("|"),JSON.stringify(S.shelfDone[sh]||null),JSON.stringify(shelfLock(sh)||null),S.cfg.taskStatus,masterRows(sh).length].join("#");
+  if(sh)return [lineRows(sh).map(l=>l.id+":"+l.qty+":"+(l.ts||"")).join("|"),JSON.stringify(S.shelfDone[sh]||null),JSON.stringify([(shelfLock(sh)||{}).by,(shelfLock(sh)||{}).dev]),S.cfg.taskStatus,masterRows(sh).length].join("#");
   return JSON.stringify([S.cfg.shelfLocks,S.shelfDone,S.lines.length,S.master.length,S.cfg.taskStatus]);
 }
 function scheduleRender(soft,delay){if(!soft)renderHard=true;clearTimeout(renderT);
@@ -1611,6 +1629,7 @@ function appendScan(shelf,sku,extra){
       seller:sellerOf(shelf,sku),dev:DEV,extra:!!extra.extra,nonNum:!!extra.nonNum};
     row.userQty[S.me.id]=inc;S.lines.push(row); if(!S.idx.lineShelf.has(shelf))S.idx.lineShelf.set(shelf,[]); S.idx.lineShelf.get(shelf).push(row); S.idx.lineKey.set(String(row.id),row);
   }
+  row.live=isBlind();
   if(S.sync)S.sync.dirtyIds.add(String(row.id));
   save("lines");
 }
@@ -1631,6 +1650,7 @@ function vScan(host,t){
   if(S.activeShelf) return scanShelf(host);
 
   host.append(el("h2",{text:"Scan a shelf"}));
+  host.append(modePicker());
   host.append(el("p",{class:"sub",text:"Scan or type the shelf code. A bin is locked to one user while it is open; a user can keep only one bin open at a time."}));
   const myBin=myOpenBin();
   if(myBin){
@@ -1682,11 +1702,11 @@ function vScan(host,t){
         tapTwice("btn ghost sm","Delete",()=>deleteShelf(s.shelf),{disabled:s.done||S.cfg.taskStatus==="COMPLETE",
           title:s.done?"Reopen the shelf first":"",style:"float:right"}),
         el("div",{class:"id",text:s.shelf}),
-        el("div",{class:"mt",text:s.skuCounted+"/"+s.skuTotal+" SKU · sys "+fmt(s.sysQty)}),
-        el("div",{class:"bar"},el("i",{class:s.state==="done"?"ok":s.state==="part"?"warn":"",style:"width:"+p+"%"})),
+        el("div",{class:"mt",text:isBlind()?s.lines+" entries":s.skuCounted+"/"+s.skuTotal+" SKU · sys "+fmt(s.sysQty)}),
+        isBlind()?null:el("div",{class:"bar"},el("i",{class:s.state==="done"?"ok":s.state==="part"?"warn":"",style:"width:"+p+"%"})),
         el("div",{class:"ft"},
           el("span",{class:"tag "+(s.state==="done"?"ok":s.state==="part"?"warn":"idle"),text:s.state==="done"?"Completed":s.state==="part"?"In progress":"Pending"}),
-          s.lines?el("span",{class:"code",style:"color:var(--ink-2)",text:fmt(s.cntQty)+(s.done?" ("+sgn(s.diff)+")":"")}):null),
+          s.lines?el("span",{class:"code",style:"color:var(--ink-2)",text:fmt(s.cntQty)+(s.done&&!isBlind()?" ("+sgn(s.diff)+")":"")}):null),
         s.by?el("div",{class:"mt",style:"margin:5px 0 0",text:"by "+s.by}):null,
         (!s.done&&lk&&ls!=="none")?el("div",{class:"mt",style:"margin:5px 0 0",text:"🔒 "+(lk.byName||"locked")}):null,
         (!s.done&&isAdmin()&&lk&&lk.by!==S.me.id)?el("button",{class:"btn ghost xs",style:"margin-top:4px",async onclick(){
@@ -1732,7 +1752,7 @@ function scanShelf(host){
 
   host.append(el("div",{class:"row",style:"margin-bottom:10px"},
     el("button",{class:"btn ghost sm",onclick(){leaveShelf(shelf)}},"← All shelves"),
-    el("h2",{style:"margin:0",text:shelf}),el("span",{class:"category-badge",text:categoryLabel(category)}),
+    el("h2",{style:"margin:0",text:shelf}),el("span",{class:"category-badge",text:isBlind()?"Blind Scanning":categoryLabel(category)}),
     el("span",{class:"tag "+(locked?"ok":st.lines?"warn":"idle"),
       text:locked?"Completed":st.lines?"In progress":"Pending"}),
     locked&&st.sub?el("span",{class:"code muted",
@@ -1741,6 +1761,7 @@ function scanShelf(host){
   /* System / Physical / Variance stay on top so the user can check them before submitting */
   const tilesHost=el("div");
   const fillTiles=()=>{const s2=shelfStat(shelf);
+    if(isBlind()){tilesHost.replaceChildren(el("div",{class:"tiles"},tile("Physical counted",fmt(s2.cntQty),s2.lines+" entries","y")));return}
     tilesHost.replaceChildren(el("div",{class:"tiles"},
       tile("System qty",fmt(s2.sysQty),s2.skuTotal+" SKU on this shelf","b"),
       tile("Physical counted",fmt(s2.cntQty),s2.lines+" entries","y"),
@@ -1765,7 +1786,7 @@ function scanShelf(host){
   }
   const readOnly=locked||ls!=="mine";
   const linesHost=el("div"),reconHost=el("div");
-  const heavy=()=>{const s2=shelfStat(shelf);linesHost.replaceChildren(shelfLineTable(shelf,readOnly));reconHost.replaceChildren(shelfRecon(shelf,s2,readOnly))};
+  const heavy=()=>{const s2=shelfStat(shelf);linesHost.replaceChildren(shelfLineTable(shelf,readOnly));if(!isBlind())reconHost.replaceChildren(shelfRecon(shelf,s2,readOnly))};
   heavy();host.append(linesHost,reconHost);
   if(!readOnly){S._heavy=heavy;S._fast=()=>{fillTiles();if(S._entryFast)S._entryFast()}}
 }
@@ -1799,7 +1820,8 @@ async function submitShelf(shelf){
     el("div",{text:"SKU counted "+st.skuCounted+" / "+st.skuTotal+(st.extraSku?" · "+st.extraSku+" extra SKU":"")}),
     pend?el("div",{style:"color:var(--bad);margin-top:6px",text:pend+" SKU not counted — they will be reported short."}):null,
     el("div",{class:"hint",text:"Submit pe data Google Sheet me jayega (internet chahiye). Server confirm karega, uske baad bin lock hoga."}));
-  if(!(await uiConfirm({title:"Submit bin "+shelf+"?",body,ok:"Yes, submit bin",cancel:"No, go back",tone:"ok"})))return;
+  const blindBody=el("div",{text:"Total counted: "+fmt(st.cntQty)+" pcs · "+st.lines+" entries"});
+  if(!(await uiConfirm({title:"Submit bin "+shelf+"?",body:isBlind()?blindBody:body,ok:"Yes, submit bin",cancel:"No, go back",tone:"ok"})))return;
   clearTimeout(S._hvT);
   S.shelfDone[shelf]={by:S.me.id,byName:S.me.name,at:new Date().toISOString()};
   save("state");
@@ -1895,7 +1917,7 @@ function shelfLineTable(shelf,locked){
         el("button",{type:"button",class:"btn ghost xs",style:"margin-right:4px",onclick(){editScanLine(l.id)}},"Edit"),
         el("button",{type:"button",class:"btn ghost xs",onclick(){deleteScanLine(l.id)}},"Delete")
       ] : el("span",{class:"muted",text:"—"})),
-      el("td",{class:"code"},l.sku,l.extra?el("span",{class:"tag extra",style:"margin-left:5px",text:"excess"}):null,l.nonNum?el("span",{class:"tag nn",style:"margin-left:5px",text:"non-numeric"}):null),
+      el("td",{class:"code"},l.sku,l.extra&&!isBlind()?el("span",{class:"tag extra",style:"margin-left:5px",text:"excess"}):null,l.nonNum&&!isBlind()?el("span",{class:"tag nn",style:"margin-left:5px",text:"non-numeric"}):null),
       el("td",{text:l.seller||sellerOf(shelf,l.sku)||"—"}),
       el("td",{text:desc||"—"}),
       el("td",{},el("span",{class:"category-badge",text:categoryLabel(cat)})),
@@ -1926,8 +1948,8 @@ function entryRow(shelf,skuIdx){
   targetRows.forEach(r=>target.set(r.sku,(target.get(r.sku)||0)+num(r.qty)));
   const counted=sku=>categoryScanCount(shelf,sku);
   card.append(el("div",{class:"mode-banner"},
-    el("div",{},el("strong",{text:"SKU-based scanning — saved on this device"}),
-      el("div",{class:"hint",text:"Internet is not used while scanning. Everything uploads to Google Sheet only when you press Submit."})),
+    el("div",{},el("strong",{text:isBlind()?"Blind scanning — scan, qty, submit":"SKU-based scanning — saved on this device"}),
+      el("div",{class:"hint",text:isBlind()?"Har entry turant Google Sheet me jati hai. Internet na ho to device me save rahegi aur baad me upload hogi.":"Internet is not used while scanning. Everything uploads to Google Sheet only when you press Submit."})),
     el("span",{class:"category-badge",text:"SKU Category"})));
 
   const sticky=el("div",{class:"scan-sticky"});
@@ -1937,7 +1959,8 @@ function entryRow(shelf,skuIdx){
   const extraWrap=el("div",{class:"scan-extra",style:"display:none"});
   const batch=el("input",{placeholder:"Batch",autocomplete:"off"});kbAttrs(batch,"text");
   const mfg=el("input",{type:"date"}),exp=el("input",{type:"date"});
-  const qty=el("input",{type:"number",min:"1",step:"1",value:"1"});kbAttrs(qty,"numeric");
+  const qty=el("input",{type:"number",min:"1",step:"1",value:"1",inputmode:"numeric"});if(!isBlind())kbAttrs(qty,"numeric");
+  const catOf=v=>(isBlind()&&S.blindCat)||skuCategory(shelf,v);
   const mode=el("div",{class:"hint",style:"min-height:20px"});
   const status=el("div",{class:"scan-status idle",text:"Ready — scan the first SKU."});
   const logHost=el("div",{class:"scan-log"});
@@ -1957,12 +1980,13 @@ function entryRow(shelf,skuIdx){
   /* SUBMIT sits directly under the scan box */
   card.append(el("div",{class:"submit-wrap"},
     el("button",{type:"button",class:"btn ok block submit-big",onclick(){submitShelf(shelf)}},"✓ Submit bin "+shelf),
-    el("div",{class:"hint",text:"Check System / Physical / Variance, then Submit. Data goes to Google Sheet now, and the server confirms the pcs."})));
+    el("div",{class:"hint",text:isBlind()?"Bin ki ginti poori hone par Submit karke bin close karein.":"Check System / Physical / Variance, then Submit. Data goes to Google Sheet now, and the server confirms the pcs."})));
 
   /* ---- live strip + pending SKU list: rebuilt after every scan (cheap) ---- */
   function pendingInfoNow(){let ps=0,pp=0;target.forEach((q,c)=>{const g=counted(c);if(g<q){ps++;pp+=q-g}});return{ps,pp}}
   function fillStrip(){
     const s2=shelfStat(shelf),pi=pendingInfoNow();
+    if(isBlind()){strip.replaceChildren(el("span",{},"Counted ",el("b",{text:fmt(s2.cntQty)})));return}
     strip.replaceChildren(
       el("span",{},"Physical ",el("b",{text:fmt(s2.cntQty)})," / System ",el("b",{text:fmt(s2.sysQty)})),
       el("span",{class:"var "+(s2.diff===0?"ok":s2.diff>0?"warn":"bad")},"Variance ",el("b",{text:sgn(s2.diff)})),
@@ -1972,6 +1996,7 @@ function entryRow(shelf,skuIdx){
   const progHost=el("div",{class:"card",style:"margin-top:10px;padding:10px"});
   card.append(progHost);
   function fillProgress(){
+    if(isBlind()){progHost.style.display="none";return}
     const pf=S.pf||"pending";
     const rows=[];
     target.forEach((q,c)=>{const g=counted(c);rows.push({sku:c,q,g,d:g-q,extra:false})});
@@ -2015,10 +2040,15 @@ function entryRow(shelf,skuIdx){
   function resetForm(){clearTimeout(autoTimer);sku.value="";batch.value="";mfg.value="";exp.value="";qty.value="1";okFor="";okFlags=null;
     extraWrap.style.display="none";add.style.display="none"}
   function paint(){
-    const v=cleanCode(), sys=target.get(v)||0, cat=v?skuCategory(shelf,v):"";
+    const v=cleanCode(), sys=target.get(v)||0, cat=v?catOf(v):"";
     if(!v){mode.className="hint";mode.textContent="";extraWrap.style.display="none";add.style.display="none";return}
     const desc=(skuIdx.get(v)||{}).desc||"";
-    const sysNote=sys?"":"Not in this bin's uploaded list — you will be asked to confirm it as excess.";
+    const sysNote=sys||isBlind()?"":"Not in this bin's uploaded list — you will be asked to confirm it as excess.";
+    [batch,mfg,exp].forEach(i=>i.parentNode.style.display=isCosmetics(cat)?"":"none");
+    if(isBlind()&&!isCosmetics(cat)){
+      mode.className="hint ok";mode.textContent=(desc?desc+" · ":"")+categoryLabel(cat)+" — qty dalein, phir Enter ya Submit qty.";
+      extraWrap.style.display="grid";add.style.display="inline-flex";add.disabled=false;add.textContent="Submit qty";return;
+    }
     if(isCosmetics(cat)){
       mode.className="hint ok";mode.textContent=(desc?desc+" · ":"")+"Cosmetics — Batch, MFG, Expiry and Qty are mandatory. "+sysNote;
       extraWrap.style.display="grid";add.style.display="inline-flex";
@@ -2036,7 +2066,7 @@ function entryRow(shelf,skuIdx){
     const inBin=target.has(v), numeric=/^[0-9]+$/.test(v), flags={}, why=[];
     if(!inBin){flags.extra=true;why.push("Yeh SKU / EAN is bin "+shelf+" ki uploaded list me nahi hai.")}
     if(!numeric&&!inBin){flags.nonNum=true;why.push("Code numeric nahi hai (EAN me sirf digits 0-9 hote hain) — scanner ne galat character padha ho sakta hai.")}
-    if(!why.length)return flags;
+    if(!why.length||isBlind())return flags;
     if(okFor===v)return okFlags;
     gating=true;sku.blur();
     const ok=await uiConfirm({title:flags.extra?"Excess scan — confirm karein":"Non-numeric code — confirm karein",
@@ -2050,7 +2080,8 @@ function entryRow(shelf,skuIdx){
   async function handleEnter(){
     clearTimeout(autoTimer);if(gating)return;paint();
     const v=cleanCode();if(!v)return;
-    if(isCosmetics(skuCategory(shelf,v))){
+    if(isBlind()&&!isCosmetics(catOf(v))){qty.focus();qty.select();return}
+    if(isCosmetics(catOf(v))){
       const f=await gate(v);
       if(!f){note("bad","Discarded (not saved): "+v,v,"discarded");resetForm();focusNoKb(sku);hideKb();return}
       paint();focusNoKb(batch);
@@ -2062,7 +2093,8 @@ function entryRow(shelf,skuIdx){
     if(S.kb)return;
     autoTimer=setTimeout(()=>{
       const v=cleanCode(); if(!v||gating||v.length<6)return;
-      if(isCosmetics(skuCategory(shelf,v)))return;
+      if(isBlind())return handleEnter();
+      if(isCosmetics(catOf(v)))return;
       commit();
     },700);
   }
@@ -2080,13 +2112,15 @@ function entryRow(shelf,skuIdx){
     if(gating)return;
     const v=cleanCode(); if(!v){toast("Scan SKU first","err");focusNoKb(sku);return}
     if(!lockOk(shelf)){note("bad","NOT SAVED — bin lock is missing. Lock the bin again.",v,"blocked");resetForm();render();return}
-    const cat=skuCategory(shelf,v);
+    const cat=catOf(v);
+    /* a barcode scanned into the qty box must never be saved as a quantity */
+    if(isBlind()&&!/^[1-9]\d{0,4}$/.test(qty.value)){toast("Qty sahi dalein (1-99999). Agla EAN qty box me to scan nahi hua?","err");qty.value="1";qty.focus();qty.select();return}
     let q=1;
     if(isCosmetics(cat)){
       if(!batch.value.trim()||!mfg.value||!exp.value){toast("Batch, MFG and Expiry are compulsory for Cosmetics","err");return}
       if(!life(mfg.value,exp.value)){toast("Expiry must be after MFG date","err");return}
-      q=Math.max(1,Math.floor(num(qty.value))||1);
     }
+    if(isBlind()||isCosmetics(cat))q=Math.max(1,Math.floor(num(qty.value))||1);
     const flags=await gate(v);
     if(!flags){note("bad","Discarded (not saved): "+v,v,"discarded");resetForm();focusNoKb(sku);hideKb();return}
     try{
@@ -2095,11 +2129,12 @@ function entryRow(shelf,skuIdx){
     resetForm();
     S._lastSku=v;
     const got=counted(v),sys=target.get(v)||0;
+    if(isBlind()){note("ok","✓ +"+fmt(q)+"  "+v,v,"+"+fmt(q));queuePush(300)}else
     note(flags.extra?"warn":"ok",(flags.extra?"EXCESS +":"✓ +")+fmt(q)+"  "+v+(sys?"  →  "+fmt(got)+" / "+fmt(sys):"  →  "+fmt(got)+" (not in upload)"),v,"+"+fmt(q)+(sys?" ("+fmt(got)+"/"+fmt(sys)+")":" excess"));
     /* fast part now, heavy tables a moment later - the SKU box itself is never rebuilt, so the next scan cannot be lost */
     if(S._fast)S._fast();
     clearTimeout(S._hvT);S._hvT=setTimeout(()=>{if(S._heavy)S._heavy()},500);
-    scanChip();
+    if(!isBlind())scanChip();
     focusNoKb(sku);hideKb();
   }
   /* Scanner keystrokes must never be lost: if focus slipped off the SKU box, keys are collected here and handed over on Enter. */
@@ -2114,7 +2149,7 @@ function entryRow(shelf,skuIdx){
   document.addEventListener("keydown",S._kd,true);
   sku.addEventListener("blur",()=>{if(S.kb)return;setTimeout(()=>{if(MODAL_OPEN===0&&!gating&&sku.isConnected&&(!document.activeElement||document.activeElement===document.body))focusNoKb(sku)},150)});
   setTimeout(()=>{focusNoKb(sku);hideKb()},40);
-  scanChip();
+  if(!isBlind())scanChip();
   return card;
 }
 
