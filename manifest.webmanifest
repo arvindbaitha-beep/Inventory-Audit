@@ -1,0 +1,26 @@
+{
+  "id": "./",
+  "name": "Inventory Audit – Stock Audit WMS",
+  "short_name": "Inventory Audit",
+  "description": "Warehouse stock audit and inventory scanning",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#061B48",
+  "theme_color": "#08285F",
+  "icons": [
+    {
+      "src": "./assets/inventory-audit-icon.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./assets/inventory-audit-icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
