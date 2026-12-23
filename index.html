@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Stock Audit WMS</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#10243f">
+<link rel="apple-touch-icon" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -380,14 +383,6 @@ th.actc{background:var(--panel-2);z-index:3}
 tr.hit td{background:#e9f8ef!important}
 
 </style>
-<link rel="manifest" href="./manifest.webmanifest">
-<meta name="theme-color" content="#08285F">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Inventory Audit">
-<link rel="icon" type="image/png" sizes="192x192" href="./assets/inventory-audit-192.png">
-<link rel="apple-touch-icon" href="./assets/inventory-audit-192.png">
 </head>
 <body>
 <div id="root"></div>
@@ -492,6 +487,10 @@ function kbAttrs(i,kind){i.dataset.kbkind=kind||"text";
   else i.setAttribute("inputmode","none");   // auto-focus stays silent; a tap opens the keyboard (below)
   return i}
 /* Keyboard OFF = scanner input. Works without tapping the box first, and with scanners that send Enter, Tab or nothing. */
+let installEvt=null;
+if("serviceWorker" in navigator&&location.protocol==="https:")navigator.serviceWorker.register("sw.js").catch(()=>{});
+window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();installEvt=e;const b=$("#installBtn");if(b)b.style.display=""});
+window.addEventListener("appinstalled",()=>{installEvt=null;const b=$("#installBtn");if(b)b.style.display="none"});
 let wedgeT=null;
 /* Keyboard OFF: the keyboard opens only when the user taps a box */
 document.addEventListener("pointerdown",e=>{
@@ -1174,6 +1173,7 @@ function render(){
       text:!S.cloud.url?"Sheet not linked":S.cloud.err?"Sync failed":"Sheet linked"}):null,
     el("div",{class:"who"},el("span",{class:"av",text:initials(S.me.name)}),
       el("span",{},S.me.name," ",el("span",{class:"tag "+(isAdmin()?"info":"idle"),text:isAdmin()?"Admin":"Operator"}))),
+    el("button",{class:"ib",id:"installBtn",style:installEvt?"":"display:none",onclick(){if(!installEvt)return;installEvt.prompt();installEvt=null;this.style.display="none"}},"Install app"),
     el("button",{class:"ib",onclick:themeToggle,title:"Light / dark"},"◐"),
     el("button",{class:"ib",onclick(){S.me=null;snap();render()}},"Sign out"));
 
@@ -1351,6 +1351,7 @@ async function deleteShelf(shelf){
 }
 /*────── DASHBOARD ──────*/
 function vDash(host,t){
+  host.append(blDashCard());
   const pct=t.shelves?((t.done/t.shelves)*100):0;
   const skuPct=t.skuTotal?((t.skuCounted/t.skuTotal)*100):0;
   const myQty=S.lines.filter(l=>l.by===S.me.id||(l.userQty&&num(l.userQty[S.me.id])>0)).reduce((a,l)=>a+(l.userQty?num(l.userQty[S.me.id]):num(l.qty)),0);
@@ -1738,8 +1739,9 @@ async function flushBlind(){
   if(blBusy||!BL.outbox.length||!cloudReady())return;
   blBusy=true;
   try{while(BL.outbox.length){
+    const sent=BL.outbox[0].submitId;
     await cloudCall(Object.assign({key:S.cloud.key,action:BL.outbox[0].replace?"blindReplace":"blindSubmit"},BL.outbox[0]),null,60000);
-    BL.outbox.shift();blSave();blErr="";blShow();
+    BL.outbox=BL.outbox.filter(o=>o.submitId!==sent);blSave();blErr="";blShow();
   }}catch(e){blErr=e.message||"Upload failed"}
   finally{blBusy=false;blShow()}
 }
@@ -1748,12 +1750,13 @@ function blStatus(){
   const why=/Unknown POST action/.test(blErr)?"Google par purana Code.gs chal raha hai. Apps Script me naya code paste karke New version deploy karein.":!cloudReady()?"Google Sheet link nahi hai":blErr;
   return"⚠ "+BL.outbox.length+" bin abhi Sheet me nahi gaye (device me safe hain)"+(why?" — "+why:"")}
 function blShow(){const n=$("#blPend");if(n){n.textContent=blStatus();n.className=BL.outbox.length&&blErr?"banner w":"hint"}}
-const blHistory=()=>{try{return JSON.parse(localStorage.getItem("wms.blindDone"))||[]}catch(e){return[]}};
+let blH=null;
+const blHistory=()=>{if(!blH){try{blH=JSON.parse(localStorage.getItem("wms.blindDone"))||[]}catch(e){blH=[]}}return blH};
 function blKeep(batch){try{const h=blHistory();h.push(batch);localStorage.setItem("wms.blindDone",JSON.stringify(h))}catch(e){}}
 function blDownload(){
   const q=x=>'"'+String(x==null?"":x).replace(/"/g,'""')+'"';
-  const rows=[["Bin","EAN","Category","Batch","MFG","Expiry","Qty","User","Scanned At"]];
-  const latest=new Map();blHistory().forEach(h=>{const old=h.replace?[]:latest.get(h.bin)||[];latest.set(h.bin,old.concat(h.rows.map(r=>[h.bin,'\t'+r.sku,r.category,r.batch,r.mfg,r.exp,r.qty,h.userName,r.ts])))});
+  const rows=[["Seller","Bin","EAN","Category","Batch","MFG","Expiry","Qty","User","Scanned At"]];
+  const latest=new Map();blHistory().forEach(h=>{const old=h.replace?[]:latest.get(h.bin)||[];latest.set(h.bin,old.concat(h.rows.map(r=>[r.seller,h.bin,'\t'+r.sku,r.category,r.batch,r.mfg,r.exp,r.qty,h.userName,r.ts])))});
   latest.forEach(v=>rows.push(...v));
   if(rows.length<2){toast("Abhi koi submitted bin nahi hai","err");return}
   const a=el("a",{href:URL.createObjectURL(new Blob(["\ufeff"+rows.map(r=>r.map(q).join(",")).join("\n")],{type:"text/csv"})),download:"blind-scan-backup.csv"});
@@ -1769,35 +1772,84 @@ async function askReopenShelf(shelf){
 }
 /* what this device last saved for a bin: a re-open replaces everything before it */
 function blPrev(bin){let rows=null;blHistory().forEach(h=>{if(h.bin===bin)rows=h.replace?h.rows.slice():(rows||[]).concat(h.rows)});return rows}
-const blAsk=bin=>cloudCall({key:S.cloud.key,action:"blindCheck",bin},null,8000).then(j=>j.data.rows);
-/* The bin opens at once. The other devices' data is checked in the background, so scanning never waits. */
-async function blCheck(bin){
-  const local=blPrev(bin);
-  let remote=null;
-  if(!local){if(!cloudReady())return;try{remote=await blAsk(bin)}catch(e){return}
-    if(!remote.length)return}
-  if(BL.bin!==bin||BL.reopen)return;
-  const yes=await uiConfirm({title:"Bin "+bin,body:"This bin has already been scanned. If you want to re-open, please click Re-open.",ok:"Re-open",cancel:"Cancel",tone:"ok"});
-  if(BL.bin!==bin)return;
-  if(!yes){BL.bin="";BL.rows=[];blSave();render();return}
-  let prev=remote||local;
-  /* the Sheet is the master copy, unless this device still has that bin waiting to upload */
-  if(!remote&&cloudReady()&&!BL.outbox.some(o=>o.bin===bin)){try{const r=await blAsk(bin);if(r.length)prev=r}catch(e){}}
-  if(BL.bin!==bin)return;
-  BL.rows=prev.concat(BL.rows);BL.reopen=true;blSave();render();
+const blCall=(action,bin,extra)=>cloudCall(Object.assign({key:S.cloud.key,action,bin,dev:DEV,userName:S.me.name},extra),null,12000).then(j=>j.data);
+const blUnlock=bin=>{if(cloudReady())blCall("blindUnlock",bin).catch(()=>{})};
+let blOpening=false;
+/* Ask the server first: is another user on this bin, and was it already counted? */
+async function openBlindBin(bin){
+  if(blOpening)return;blOpening=true;
+  try{
+    toast("Bin "+bin+" check ho raha hai…");
+    await flushBlind();
+    let d=null;
+    if(cloudReady()){try{d=await blCall("blindLock",bin)}catch(e){}}
+    if(d&&d.lockedBy){toast("Bin "+bin+" already in process — "+d.lockedBy+" scan kar raha hai","err");render();return}
+    if(!d)toast("Server check nahi ho paya: dhyan rakhein, koi aur is bin par na ho","err");
+    const done=d?d.rows.length>0:!!blPrev(bin);
+    let rows=[],reopen=false;
+    if(done){
+      if(!(await uiConfirm({title:"Bin "+bin,body:"This bin has already been scanned. If you want to re-open, please click Re-open.",ok:"Re-open",cancel:"Cancel",tone:"ok"}))){blUnlock(bin);render();return}
+      /* re-open replaces the bin in the Sheet, so it must start from the Sheet's complete copy */
+      if(!d){toast("Re-open ke liye internet zaruri hai","err");render();return}
+      rows=d.rows;reopen=true;
+    }
+    BL.bin=bin;BL.rows=rows;BL.reopen=reopen;blSave();render();
+  }finally{blOpening=false}
+}
+/* recovery: sends this device's submitted bins again; the server adds only what the Sheet does not have */
+async function blResend(){
+  const last={};blHistory().forEach((h,n)=>{if(h.replace)last[h.bin]=n});
+  const list=blHistory().filter((h,n)=>!(n<last[h.bin]));
+  if(!list.length){toast("Is device par koi submitted bin nahi hai","err");return}
+  if(!(await uiConfirm({title:"Missing data dobara bhejein?",body:list.length+" bins check honge. Sheet me jo nahi hai wahi judega.",ok:"Send",tone:"ok"})))return;
+  list.forEach(h=>{if(!BL.outbox.some(o=>o.submitId===h.submitId))BL.outbox.push(Object.assign({},h,{replace:false}))});
+  blSave();blShow();flushBlind();
+}
+/* the same app open twice (browser + installed app) must not overwrite each other's pending data */
+window.addEventListener("storage",e=>{
+  if(e.key==="wms.blindDone")blH=null;
+  if(e.key==="wms.blind"&&e.newValue){try{Object.assign(BL,JSON.parse(e.newValue))}catch(x){}}
+});
+/* this device: submitted bins (a re-open replaces the earlier count) plus the bin open now */
+function blTotals(){
+  const bins=new Map();
+  blHistory().forEach(h=>{const x=h.rows.map(r=>Object.assign({bin:h.bin},r));bins.set(h.bin,h.replace?x:(bins.get(h.bin)||[]).concat(x))});
+  if(BL.bin&&BL.rows.length){const x=BL.rows.map(r=>Object.assign({bin:BL.bin},r));bins.set(BL.bin,BL.reopen?x:(bins.get(BL.bin)||[]).concat(x))}
+  let qty=0,last=null;
+  bins.forEach(v=>v.forEach(r=>{qty+=num(r.qty);if(!last||String(r.ts)>String(last.ts))last=r}));
+  return{qty,bins:bins.size,last};
+}
+function blTiles(qty,bins,last){return el("div",{class:"tiles"},
+  tile("Total scanned qty",fmt(qty),bins+" bins","y"),
+  tile("Last scanned qty",last?fmt(num(last.qty)):"—",last?last.sku+" · "+last.bin:"Abhi koi scan nahi"))}
+function blDashCard(){
+  const s=blTotals(),body=el("div",{},blTiles(s.qty,s.bins,s.last));
+  const note=el("div",{class:"hint",text:"Is device ka data"});
+  if(cloudReady())cloudCall({key:S.cloud.key,action:"blindStats"},null,15000).then(j=>{
+    const d=j.data;body.replaceChildren(blTiles(d.qty,d.bins,d.last));note.textContent="Sabhi devices ke submitted bins (Google Sheet se)"}).catch(()=>{});
+  return el("div",{class:"card"},el("h3",{text:"Blind Scanning"}),body,note);
+}
+function sellerField(){
+  const names=[...new Set(S.master.map(r=>r.seller).concat(blHistory().flatMap(h=>h.rows.map(r=>r.seller))).filter(Boolean))].sort();
+  const i=kbAttrs(el("input",{type:"text",list:"sellerList",autocomplete:"off",placeholder:"Seller ka naam likhein",
+    oninput(){BL.seller=i.value.trim();blSave()}}),"text");
+  i.value=BL.seller||"";
+  return el("label",{class:"f"},el("span",{text:"Seller *"}),i,el("datalist",{id:"sellerList"},names.map(n=>el("option",{value:n}))));
 }
 function vBlind(host){
   S.formDirty=null;
   host.append(el("div",{id:"blPend",style:"margin-bottom:8px"}),el("div",{class:"row",style:"margin-bottom:8px"},
     el("button",{type:"button",class:"btn ghost sm",onclick(){blErr="";flushBlind();toast("Upload try ho raha hai")}},"Upload now"),
-    el("button",{type:"button",class:"btn ghost sm",onclick:blDownload},"Download backup")));
+    el("button",{type:"button",class:"btn ghost sm",onclick:blDownload},"Download backup"),
+    el("button",{type:"button",class:"btn ghost sm",onclick:blResend},"Missing data bhejein")));
   setTimeout(blShow,0);
   const box=(ph,onEnter)=>{const i=el("input",{class:"big",type:"text",placeholder:ph,autocomplete:"off",autocapitalize:"characters",spellcheck:"false",
     onkeydown(e){if(e.key==="Enter"){e.preventDefault();const v=norm(i.value);if(v)onEnter(v,i)}}});kbAttrs(i,"text");i.dataset.scan="1";return i};
   const okBtn=(label,i)=>el("button",{type:"button",class:"btn hv",style:"margin-top:8px",onclick(){i.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter"}))}},label);
   if(!BL.bin){
-    const bin=box("Scan bin barcode…",(v,i)=>{if(!isBinCode(v))return wrongBin(i);BL.bin=v;BL.rows=[];BL.reopen=false;blSave();render();blCheck(v)});
-    host.append(el("div",{class:"card"},el("div",{class:"lblrow"},el("span",{text:"Bin scan"}),kbButton(bin)),bin,okBtn("Open bin",bin)));
+    const s=blTotals();host.append(blTiles(s.qty,s.bins,s.last));
+    const bin=box("Scan bin barcode…",(v,i)=>{if(!isBinCode(v))return wrongBin(i);if(!BL.seller){toast("Pehle Seller ka naam dalein","err");i.value="";return}openBlindBin(v)});
+    host.append(el("div",{class:"card"},sellerField(),el("div",{class:"lblrow"},el("span",{text:"Bin scan"}),kbButton(bin)),bin,okBtn("Open bin",bin)));
     setTimeout(()=>focusNoKb(bin),30);return;
   }
   const fld=(label,i)=>el("label",{class:"f"},el("span",{text:label}),i);
@@ -1816,7 +1868,8 @@ function vBlind(host){
     if(!v){toast("Pehle EAN scan karein","err");sku.focus();return}
     if(!/^[1-9]\d{0,4}$/.test(qty.value)){toast("Qty 1 se 99999 ke beech dalein","err");qty.value="1";qty.select();return}
     if(c&&(!batch.value.trim()||!mfg.value||!exp.value||!life(mfg.value,exp.value))){toast("Cosmetics: sahi Batch, MFG aur Expiry dalein","err");return}
-    BL.rows.push({sku:v,category:cat.value,batch:c?batch.value.trim():"",mfg:c?mfg.value:"",life:c?num(months.value):0,exp:c?exp.value:"",qty:num(qty.value),ts:new Date().toISOString()});
+    if(!BL.seller){toast("Seller ka naam dalein","err");return}
+    BL.rows.push({seller:BL.seller,sku:v,category:cat.value,batch:c?batch.value.trim():"",mfg:c?mfg.value:"",life:c?num(months.value):0,exp:c?exp.value:"",qty:num(qty.value),ts:new Date().toISOString()});
     blSave();sku.value=batch.value=mfg.value=months.value=exp.value="";qty.value="1";paintList();focusNoKb(sku);
     toast("✓ Saved: "+v+" × "+BL.rows[BL.rows.length-1].qty,"good");
     if(S.kbm==="none"&&fromSubmit!==true)setTimeout(()=>openCamera(sku),80);
@@ -1826,14 +1879,16 @@ function vBlind(host){
   qty.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();if(Date.now()-eanAt>350)add()}});
   const listHost=el("div",{class:"card"});
   const sum=()=>BL.rows.reduce((a,x)=>a+x.qty,0);
+  const totalsHost=el("div");
   function paintList(){
+    const s=blTotals();totalsHost.replaceChildren(blTiles(s.qty,s.bins,s.last));
     listHost.replaceChildren(el("h3",{text:fmt(sum())+" pcs · "+BL.rows.length+" entries"+(BL.rows.length>30?" (last 30)":"")}),
       ...BL.rows.slice(-30).reverse().map(x=>el("div",{class:"row",style:"justify-content:space-between;margin-bottom:6px"},
-        el("span",{class:"code",text:x.sku+" × "+x.qty+(x.exp?" · Exp "+x.exp:"")}),
+        el("span",{class:"code",text:x.sku+" × "+x.qty+(x.seller?" · "+x.seller:"")+(x.exp?" · Exp "+x.exp:"")}),
         el("button",{type:"button",class:"btn ghost xs",onclick(){BL.rows.splice(BL.rows.indexOf(x),1);blSave();paintList()}},"Delete"))));
   }
-  host.append(el("h2",{text:"Bin "+BL.bin}),
-    el("div",{class:"card"},fld("Category",cat),el("div",{class:"lblrow"},el("span",{text:"EAN"}),kbButton(sku)),sku,cosm,fld("Qty",qty),
+  host.append(el("h2",{text:"Bin "+BL.bin}),totalsHost,
+    el("div",{class:"card"},sellerField(),fld("Category",cat),el("div",{class:"lblrow"},el("span",{text:"EAN"}),kbButton(sku)),sku,cosm,fld("Qty",qty),
       el("button",{type:"button",class:"btn hv",onclick(){add()}},"Save EAN + qty")),
     el("button",{type:"button",class:"btn ok block submit-big",async onclick(){
       if(norm(sku.value)&&!add(true))return;   // EAN and qty on screen count as an entry
@@ -1843,7 +1898,7 @@ function vBlind(host){
       BL.bin="";BL.rows=[];BL.reopen=false;blSave();toast("Bin submitted — next bin scan karein","good");render();flushBlind();
     }},"✓ Submit bin"),
     listHost,
-    el("button",{type:"button",class:"btn ghost",onclick(){if(BL.rows.length&&!BL.reopen){toast("Pehle entries Submit ya Delete karein","err");return}BL.bin="";BL.rows=[];BL.reopen=false;blSave();render()}},BL.reopen?"Re-open cancel karein":"Bin badlein"));
+    el("button",{type:"button",class:"btn ghost",onclick(){if(BL.rows.length&&!BL.reopen){toast("Pehle entries Submit ya Delete karein","err");return}blUnlock(BL.bin);BL.bin="";BL.rows=[];BL.reopen=false;blSave();render()}},BL.reopen?"Re-open cancel karein":"Bin badlein"));
   paintList();
   paint();setTimeout(()=>focusNoKb(sku),30);
 }
@@ -2970,23 +3025,6 @@ function vUsers(host){
 window.addEventListener("beforeunload",snap);
 render(); boot();
 window.addEventListener("pagehide",()=>{try{snap()}catch(e){}});
-</script>
-<script>
-(()=> {
- let installPrompt=null;
- const addInstallButton=()=>{
-   if(document.getElementById("pwa-install-button"))return;
-   const b=document.createElement("button");b.id="pwa-install-button";b.type="button";b.textContent="⬇ Install App";
-   b.setAttribute("aria-label","Install Inventory Audit app");
-   b.style.cssText="position:fixed;right:14px;bottom:82px;z-index:9999;background:#08285F;color:#fff;border:2px solid #12C978;border-radius:8px;padding:11px 15px;font:600 14px Inter,system-ui;box-shadow:0 3px 14px #0003;display:none";
-   b.addEventListener("click",async()=>{if(!installPrompt){alert("Chrome menu ⋮ > Install app / Add to Home screen.");return;}installPrompt.prompt();await installPrompt.userChoice;installPrompt=null;b.style.display="none";});
-   document.body.appendChild(b);
- };
- window.addEventListener("beforeinstallprompt",event=>{event.preventDefault();installPrompt=event;addInstallButton();const b=document.getElementById("pwa-install-button");if(b)b.style.display="block";});
- window.addEventListener("appinstalled",()=>{const b=document.getElementById("pwa-install-button");if(b)b.remove();});
- if("serviceWorker" in navigator)window.addEventListener("load",()=>navigator.serviceWorker.register("./service-worker.js",{scope:"./"}).catch(err=>console.warn("PWA service worker registration failed",err)));
- addInstallButton();
-})();
 </script>
 </body>
 </html>
