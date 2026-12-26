@@ -635,6 +635,39 @@ const dd=(a,b)=>Math.round((b-a)/DAY);
 function monthsBetween(a,b){let m=(b.getUTCFullYear()-a.getUTCFullYear())*12+(b.getUTCMonth()-a.getUTCMonth());
   const at=y=>new Date(Date.UTC(a.getUTCFullYear(),a.getUTCMonth()+y,a.getUTCDate()));
   if(at(m)>b)m--; const lo=at(m),hi=at(m+1); return m+(hi>lo?(b-lo)/(hi-lo):0)}
+/* ---- data quality rules ---- */
+function eanProblem(v){
+  if(/^[A-Z]/.test(v))return"Wrong EAN: "+v+" — ye Bin/Shelf code ya text lagta hai, product ka barcode scan karein";
+  if(!/^\d{8,14}$/.test(v))return"Wrong EAN: "+v+" — EAN sirf 8 se 14 digit ka hota hai";
+  return""}
+function checkDigitOk(v){if([8,12,13,14].indexOf(v.length)<0)return true;
+  let s=0;for(let i=v.length-2,w=3;i>=0;i--,w=4-w)s+=Number(v[i])*w;return(10-s%10)%10===Number(v[v.length-1])}
+function rowProblem(r){
+  const e=eanProblem(r.sku);if(e)return e;
+  if(!(num(r.qty)>=1&&num(r.qty)<=99999))return"Qty galat hai";
+  return""}
+/* date doubts only warn: the user can confirm and save */
+function dateWarn(mfg,exp){
+  const today=new Date().toLocaleDateString("en-CA"),w=[];
+  if(mfg>today)w.push("MFG date aaj ke baad ki hai");
+  if(mfg<"2000-01-01")w.push("MFG date bahut purani hai");
+  if(exp<=mfg)w.push("Expiry date MFG se pehle ya barabar hai");
+  else if(exp>(Number(mfg.slice(0,4))+11)+mfg.slice(4))w.push("Expiry 11 saal se bhi aage hai");
+  if(exp<today)w.push("Item EXPIRED hai");
+  return w}
+async function dateOk(mfg,exp){
+  const w=dateWarn(mfg,exp);
+  if(!w.length)return true;
+  return uiConfirm({title:"Date check karein",body:el("div",{},el("div",{text:"MFG "+mfg+" · Expiry "+exp}),w.map(t=>el("div",{text:"• "+t}))),ok:"Confirm & save",cancel:"Date badlein",tone:"warn"})}
+let doubtCode="";
+/* false = not accepted. Wrong format is refused; a wrong check digit asks OK or Delete. */
+async function eanAccept(v){
+  const e=eanProblem(v);
+  if(e){toast(e,"err");try{navigator.vibrate&&navigator.vibrate([200,80,200])}catch(x){}return false}
+  if(checkDigitOk(v)||doubtCode===v)return true;
+  const ok=await uiConfirm({title:"EAN confirm karein",body:"EAN "+v+" match nahi ho raha (check digit galat hai). Save karna hai ya delete?",ok:"OK, sahi hai",cancel:"Delete",tone:"warn"});
+  if(ok)doubtCode=v;
+  return ok}
 function life(mfg,exp){
   const M=pd(mfg),E=pd(exp),T=today();
   if(!M||!E||E<=M)return null;
@@ -1858,17 +1891,27 @@ function vBlind(host){
   const qty=kbAttrs(el("input",{type:"number",min:"1",step:"1",value:"1"}),"numeric");
   const batch=kbAttrs(el("input",{autocomplete:"off"}),"text"),mfg=el("input",{type:"date"}),months=kbAttrs(el("input",{type:"number",min:"1"}),"numeric"),exp=el("input",{type:"date"});
   [mfg,months].forEach(i=>i.addEventListener("input",()=>{const x=expiryFrom(mfg.value,months.value);if(x)exp.value=x}));
-  const cosm=el("div",{class:"scan-extra"},fld("Batch *",batch),fld("MFG *",mfg),fld("Shelf life (months)",months),fld("Expiry * (auto)",exp));
+  const cosm=el("div",{class:"scan-extra"},fld("Batch",batch),fld("MFG *",mfg),fld("Shelf life (months)",months),fld("Expiry * (auto)",exp));
   function paint(){cosm.style.display=isCosmetics(cat.value)?"grid":"none"}
   let eanAt=0;
-  const sku=box("Scan EAN…",()=>{eanAt=Date.now();if(isCosmetics(cat.value))batch.focus();else{qty.focus();qty.select()}});
+  const sku=box("Scan EAN…",async v=>{if(!(await eanAccept(v))){sku.value="";focusNoKb(sku);return}eanAt=Date.now();if(isCosmetics(cat.value))batch.focus();else{qty.focus();qty.select()}});
   S.formDirty=()=>!!(sku.value||batch.value||mfg.value);
-  function add(fromSubmit){
+  let adding=false;
+  async function add(fromSubmit){
+    if(adding)return;adding=true;
+    try{return await addNow(fromSubmit)}finally{adding=false}
+  }
+  async function addNow(fromSubmit){
     const v=norm(sku.value),c=isCosmetics(cat.value);
     if(!v){toast("Pehle EAN scan karein","err");sku.focus();return}
     if(!/^[1-9]\d{0,4}$/.test(qty.value)){toast("Qty 1 se 99999 ke beech dalein","err");qty.value="1";qty.select();return}
-    if(c&&(!batch.value.trim()||!mfg.value||!exp.value||!life(mfg.value,exp.value))){toast("Cosmetics: sahi Batch, MFG aur Expiry dalein","err");return}
+    if(c&&(!mfg.value||!exp.value)){toast("Cosmetics: MFG aur Expiry dalein","err");return}
     if(!BL.seller){toast("Seller ka naam dalein","err");return}
+    if(!(await eanAccept(v))){sku.value="";focusNoKb(sku);return}
+    const bad=rowProblem({sku:v,qty:num(qty.value),category:cat.value,batch:batch.value,mfg:mfg.value,exp:exp.value});
+    if(bad){toast(bad,"err");return}
+    if(c&&!(await dateOk(mfg.value,exp.value)))return;
+    doubtCode="";
     BL.rows.push({seller:BL.seller,sku:v,category:cat.value,batch:c?batch.value.trim():"",mfg:c?mfg.value:"",life:c?num(months.value):0,exp:c?exp.value:"",qty:num(qty.value),ts:new Date().toISOString()});
     blSave();sku.value=batch.value=mfg.value=months.value=exp.value="";qty.value="1";paintList();focusNoKb(sku);
     toast("✓ Saved: "+v+" × "+BL.rows[BL.rows.length-1].qty,"good");
@@ -1883,16 +1926,18 @@ function vBlind(host){
   function paintList(){
     const s=blTotals();totalsHost.replaceChildren(blTiles(s.qty,s.bins,s.last));
     listHost.replaceChildren(el("h3",{text:fmt(sum())+" pcs · "+BL.rows.length+" entries"+(BL.rows.length>30?" (last 30)":"")}),
-      ...BL.rows.slice(-30).reverse().map(x=>el("div",{class:"row",style:"justify-content:space-between;margin-bottom:6px"},
-        el("span",{class:"code",text:x.sku+" × "+x.qty+(x.seller?" · "+x.seller:"")+(x.exp?" · Exp "+x.exp:"")}),
+      ...BL.rows.filter((x,n)=>n>=BL.rows.length-30||rowProblem(x)).reverse().map(x=>el("div",{class:"row",style:"justify-content:space-between;margin-bottom:6px"},
+        el("span",{class:"code",style:rowProblem(x)?"color:#c62828;font-weight:700":"",text:(rowProblem(x)?"⚠ GALAT: ":"")+x.sku+" × "+x.qty+(x.seller?" · "+x.seller:"")+(x.exp?" · Exp "+x.exp:"")}),
         el("button",{type:"button",class:"btn ghost xs",onclick(){BL.rows.splice(BL.rows.indexOf(x),1);blSave();paintList()}},"Delete"))));
   }
   host.append(el("h2",{text:"Bin "+BL.bin}),totalsHost,
     el("div",{class:"card"},sellerField(),fld("Category",cat),el("div",{class:"lblrow"},el("span",{text:"EAN"}),kbButton(sku)),sku,cosm,fld("Qty",qty),
       el("button",{type:"button",class:"btn hv",onclick(){add()}},"Save EAN + qty")),
     el("button",{type:"button",class:"btn ok block submit-big",async onclick(){
-      if(norm(sku.value)&&!add(true))return;   // EAN and qty on screen count as an entry
+      if(norm(sku.value)&&!(await add(true)))return;   // EAN and qty on screen count as an entry
       if(!BL.rows.length){toast("Pehle EAN scan karke qty dalein","err");return}
+      const bad=BL.rows.filter(rowProblem);
+      if(bad.length){toast(bad.length+" galat entry hai (laal rang me). Delete karke dobara scan karein. "+rowProblem(bad[0]),"err");return}
       if(!(await uiConfirm({title:"Submit bin "+BL.bin+"?",body:fmt(sum())+" pcs · "+BL.rows.length+" entries",ok:"Yes, submit bin",cancel:"Back",tone:"ok"})))return;
       const batchOut={submitId:uid(),bin:BL.bin,rows:BL.rows,userName:S.me.name,dev:DEV,replace:!!BL.reopen};BL.outbox.push(batchOut);blKeep(batchOut);
       BL.bin="";BL.rows=[];BL.reopen=false;blSave();toast("Bin submitted — next bin scan karein","good");render();flushBlind();
@@ -2116,11 +2161,12 @@ async function editScanLine(id){
   if(cosm)fields.push({key:"batch",label:"Batch",value:l.batch||""},{key:"mfg",label:"MFG",type:"date",value:l.mfg||""},{key:"exp",label:"Expiry",type:"date",value:l.exp||""});
   const r=await uiForm({title:"Edit scan",body:el("div",{},"SKU ",el("code",{text:l.sku})),fields,ok:"Save",
     validate(o){if(Math.floor(num(o.qty))<1)return"Quantity must be at least 1";
-      if(cosm){if(!o.batch.trim()||!o.mfg||!o.exp)return"Batch, MFG and Expiry are compulsory for Cosmetics";if(!life(o.mfg,o.exp))return"Expiry must be after MFG date"}return""}});
+      if(cosm&&(!o.mfg||!o.exp))return"MFG and Expiry are compulsory for Cosmetics";return""}});
   if(!r)return;
   const nq=Math.floor(num(r.qty));
   if(adminTotal){const keys=Object.keys(l.userQty||{});l.qty=nq;if(keys.length===1)l.userQty[keys[0]]=nq;else if(!keys.length){l.userQty={};l.userQty[l.by]=nq}}
   else{l.userQty=l.userQty||{};l.qty=Math.max(0,num(l.qty)+(nq-cur));l.userQty[S.me.id]=nq}
+  if(cosm&&!(await dateOk(r.mfg,r.exp)))return;
   if(cosm){l.batch=r.batch.trim();l.mfg=r.mfg;l.exp=r.exp}
   l.ts=new Date().toISOString();l.lastBy=S.me.id;l.lastByName=S.me.name;
   S.sync.dirtyIds.add(String(l.id));
@@ -2219,7 +2265,7 @@ function entryRow(shelf,skuIdx){
   const addKb=el("button",{type:"button",class:"btn hv",style:S.kb?"":"display:none",onclick:()=>handleEnter()},"Add");
   const clear=el("button",{type:"button",class:"btn ghost",onclick(){resetForm();mode.className="hint";mode.textContent="";focusNoKb(sku);hideKb()}},"Clear");
   extraWrap.append(
-    el("label",{class:"f"},el("span",{text:"Batch *"}),batch),
+    el("label",{class:"f"},el("span",{text:"Batch"}),batch),
     el("label",{class:"f"},el("span",{text:"MFG *"}),mfg),
     el("label",{class:"f"},el("span",{text:"Shelf life (months)"}),months),
     el("label",{class:"f"},el("span",{text:"Expiry * (auto)"}),exp),
@@ -2300,7 +2346,7 @@ function entryRow(shelf,skuIdx){
       extraWrap.style.display="grid";add.style.display="inline-flex";
       const q=Math.max(1,Math.floor(num(qty.value))||1);
       add.textContent="Confirm "+fmt(q)+" PC"+(q===1?"":"s");
-      add.disabled=!(batch.value.trim()&&mfg.value&&exp.value&&q>=1);
+      add.disabled=!(mfg.value&&exp.value&&q>=1);
     }else{
       mode.className="hint ok";mode.textContent=(desc?desc+" · ":"")+categoryLabel(cat)+" — 1 pc, confirms automatically. "+sysNote;
       extraWrap.style.display="none";add.style.display="none";
@@ -2312,6 +2358,7 @@ function entryRow(shelf,skuIdx){
     const inBin=target.has(v), numeric=/^[0-9]+$/.test(v), flags={}, why=[];
     if(!inBin){flags.extra=true;why.push("Yeh SKU / EAN is bin "+shelf+" ki uploaded list me nahi hai.")}
     if(!numeric&&!inBin){flags.nonNum=true;why.push("Code numeric nahi hai (EAN me sirf digits 0-9 hote hain) — scanner ne galat character padha ho sakta hai.")}
+    if(!inBin&&(eanProblem(v)||!checkDigitOk(v)))why.push(eanProblem(v)||"EAN ka check digit match nahi ho raha.");
     if(!why.length)return flags;
     if(okFor===v)return okFlags;
     gating=true;sku.blur();
@@ -2360,8 +2407,9 @@ function entryRow(shelf,skuIdx){
     const cat=skuCategory(shelf,v);
     let q=1;
     if(isCosmetics(cat)){
-      if(!batch.value.trim()||!mfg.value||!exp.value){toast("Batch, MFG and Expiry are compulsory for Cosmetics","err");return}
-      if(!life(mfg.value,exp.value)){toast("Expiry must be after MFG date","err");return}
+      if(!mfg.value||!exp.value){toast("MFG and Expiry are compulsory for Cosmetics","err");return}
+      gating=true;const fine=await dateOk(mfg.value,exp.value);gating=false;
+      if(!fine){exp.focus();return}
       q=Math.max(1,Math.floor(num(qty.value))||1);
     }
     const flags=await gate(v);
