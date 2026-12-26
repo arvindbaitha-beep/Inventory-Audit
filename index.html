@@ -2378,10 +2378,27 @@ async function reopenShelf(shelf){
 }
 
 /* Submit: server confirms the bin is saved + locked before the user moves on. */
+/* EAN always starts with a digit; anything else is a shelf code or text and is never saved */
+function recoBadSku(v){if(/^\d/.test(v))return false;
+  toast("Wrong EAN: "+v+" — EAN number se shuru hota hai. Product ka barcode scan karein.","err");try{navigator.vibrate&&navigator.vibrate([200,80,200])}catch(e){}return true}
+async function clearBinScans(shelf){
+  if(!lockOk(shelf)&&!isAdmin()){toast("Bin lock aapke paas nahi hai","err");return}
+  if(!cloudReady()){toast("Iske liye internet aur Google Sheet link zaruri hai","err");return}
+  if(!(await uiConfirm({title:"Bin "+shelf+" ke saare scan hatayein?",body:"Sabhi users aur devices ke is bin ke scan Google Sheet se hatenge. Phir dobara scan karke Submit karein.",ok:"Yes, hatayein",cancel:"Cancel",tone:"bad"})))return;
+  try{
+    await waitSync();
+    const j=await cloudCall({key:S.cloud.key,action:"clearBin",taskId:S.cfg.taskId,shelf,userId:S.me.id},null,30000);
+    S.lines.filter(l=>l.shelf===shelf).forEach(l=>{const id=String(l.id);S.sync.tomb.add(id);S.sync.dirtyIds.delete(id)});
+    S.lines=S.lines.filter(l=>l.shelf!==shelf);S.scanLog=[];rebuildIndexes();save("lines");snapSync();
+    toast(j.data.removed+" purani entries hata di gayin. Ab dobara scan karein.","good");render();
+  }catch(e){toast(/Unknown POST/.test(e.message)?"Code.gs purana hai, naya deploy karein":(e.message||"Scan hat nahi paye"),"err")}
+}
 async function waitSync(){for(let i=0;i<120&&syncing;i++)await sleepMs(150)}
 /* Submit = the ONLY moment scans travel to Google Sheet. The server answers with what it stored; we compare it with what we sent. */
 async function submitShelf(shelf){
   if(!lockOk(shelf)){toast("Bin lock aapke paas nahi hai — shelf list se dobara kholein","err");render();return}
+  const wrong=S.lines.find(l=>l.shelf===shelf&&num(l.qty)>0&&!/^\d/.test(l.sku));
+  if(wrong){toast("Galat EAN entry hai: "+wrong.sku+" — ise Delete karke Submit karein","err");return}
   const st=shelfStat(shelf),rec=reconcile(shelf),pend=rec.filter(r=>!r.touched).length;
   const body=el("div",{},
     el("div",{class:"sumgrid"},
@@ -2534,6 +2551,7 @@ function entryRow(shelf,skuIdx){
 
   /* SUBMIT sits directly under the scan box */
   card.append(el("div",{class:"submit-wrap"},
+    el("button",{type:"button",class:"btn ghost sm",onclick(){clearBinScans(shelf)}},"Is bin ke saare scan hatayein (dobara scan)"),
     el("button",{type:"button",class:"btn ok block submit-big",onclick(){submitShelf(shelf)}},"✓ Submit bin "+shelf),
     el("div",{class:"hint",text:"Check System / Physical / Variance, then Submit. Data goes to Google Sheet now, and the server confirms the pcs."})));
 
@@ -2630,6 +2648,7 @@ function entryRow(shelf,skuIdx){
   async function handleEnter(){
     clearTimeout(autoTimer);if(gating)return;paint();
     const v=cleanCode();if(!v)return;
+    if(recoBadSku(v)){sku.value="";paint();focusNoKb(sku);return}
     if(isCosmetics(skuCategory(shelf,v))){
       const f=await gate(v);
       if(!f){note("bad","Discarded (not saved): "+v,v,"discarded");resetForm();focusNoKb(sku);hideKb();return}
@@ -2660,6 +2679,7 @@ function entryRow(shelf,skuIdx){
     clearTimeout(autoTimer);
     if(gating)return;
     const v=cleanCode(); if(!v){toast("Scan SKU first","err");focusNoKb(sku);return}
+    if(recoBadSku(v)){sku.value="";paint();focusNoKb(sku);return}
     if(!lockOk(shelf)){note("bad","NOT SAVED — bin lock is missing. Lock the bin again.",v,"blocked");resetForm();render();return}
     const cat=skuCategory(shelf,v);
     let q=1;
