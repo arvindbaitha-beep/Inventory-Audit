@@ -1133,9 +1133,9 @@ async function login(username,pw){
 }
 const isAdmin=()=>!!(S.me&&S.me.role==="admin");
 /* Rights: admin sees everything; an operator sees only what the admin ticked (default: scanning, both types). */
-const RIGHTS=[["scan","Scan"],["blind","Blind Scanning"],["reco","Scanning with Reco"],["dash","Dashboard"],["setup","Upload data"],["search","Master search"],["life","Shelf life"],["summary","Summary"],["export","Export"],["cloud","Cloud Sync"]];
+const RIGHTS=[["scan","Scan"],["blind","Blind Scanning"],["reco","Scanning with Reco"],["dash","Dashboard"],["setup","Upload data"],["search","Master search"],["life","Shelf life"],["summary","Summary"],["recon","Reconciliation"],["export","Export"],["cloud","Cloud Sync"]];
 const rightsOf=u=>Array.isArray(u&&u.rights)?u.rights:["scan","blind","reco"];
-const can=k=>isAdmin()||k==="scan"||rightsOf(S.me).indexOf(k)>=0;
+const can=k=>isAdmin()||k==="scan"||k==="dash"||rightsOf(S.me).indexOf(k)>=0;
 const canTouch=l=>isAdmin()||(S.me&&l.by===S.me.id);
 
 const NAV=[
@@ -1148,19 +1148,20 @@ const NAV=[
   {v:"life",t:"Shelf Life",i:"◒",c:"c5"},
   {v:"summary",t:"Final Report",i:"▤",c:"c6"},
   {g:"REPORTS"},
+  {v:"recon",t:"Reconciliation",i:"⇄",c:"c5"},
   {v:"export",t:"Reports / Export",i:"⇧",c:"c7"},
   {v:"cloud",t:"Cloud Sync",i:"☁",c:"c9"},
   {g:"ADMIN"},
   {v:"users",t:"User Management",i:"♙",c:"c8"}
 ];
-const VIEWC={dash:"c1",setup:"c2",scan:"c3",search:"c4",life:"c5",summary:"c6",export:"c7",cloud:"c9",users:"c8"};
+const VIEWC={recon:"c5",dash:"c1",setup:"c2",scan:"c3",search:"c4",life:"c5",summary:"c6",export:"c7",cloud:"c9",users:"c8"};
 let renderHard=false;
 function renderBlocked(){
   const a=document.activeElement;
   const typing=a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)&&String(a.value||"").length>0&&a.type!=="checkbox";
   if(camStop)return true;
   if(S.formDirty&&S.formDirty())return true;
-  return !S.me||typing||S.view==="setup"||S.view==="users"||S.view==="cloud";
+  return !S.me||typing||S.view==="setup"||S.view==="users"||S.view==="cloud"||S.view==="recon";
 }
 /* hard render (own scan) always runs; soft render (data from other users) is skipped while someone is typing / on a form page */
 /* data that the scan screen actually shows - a soft render is skipped when none of it changed (other users scanning other bins) */
@@ -1222,7 +1223,7 @@ function render(){
   });
 
   const main=el("main",{style:"--acc:var(--"+(VIEWC[S.view]||"c1")+")"});
-  ({dash:vDash,setup:vSetup,scan:vScan,search:vSearch,life:vLife,summary:vSummary,
+  ({recon:vRecon,dash:vDash,setup:vSetup,scan:vScan,search:vSearch,life:vLife,summary:vSummary,
     export:vExport,cloud:vCloud,users:vUsers}[S.view]||vDash)(main,t);
   main.append(el("div",{class:"foot"},
     APP+" · "+(S.cfg.job||"Untitled count")+" · Prepared by "+(S.cfg.author||"—")+
@@ -1383,8 +1384,271 @@ async function deleteShelf(shelf){
   save("master","lines","state");toast("Bin "+shelf+" deleted from current task","good");render();
 }
 /*────── DASHBOARD ──────*/
+/* ==== Reconciliation engine (pure: no screen, no network) ==== */
+const RC_MON={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+function rcDate(v){
+  const s=String(v==null?"":v).trim();if(!s)return"";
+  let m,y,mo,d;
+  if(m=s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/)){y=+m[1];mo=+m[2];d=+m[3]}
+  else if(m=s.match(/^(\d{1,2})[-\/. ](\d{1,2}|[A-Za-z]{3})[-\/. ](\d{4}|\d{2})$/)){d=+m[1];mo=RC_MON[m[2].toLowerCase()]||+m[2];y=+m[3];if(y<100)y+=2000}
+  else return null;
+  const t=new Date(Date.UTC(y,mo-1,d));
+  return t.getUTCFullYear()===y&&t.getUTCMonth()===mo-1&&t.getUTCDate()===d&&y>1999&&y<2100?t.toISOString().slice(0,10):null;
+}
+function rcCsv(text){
+  text=String(text).replace(/^\ufeff/,"");
+  const sep=(text.split("\n")[0].indexOf("\t")>=0)?"\t":",",rows=[];let row=[],c="",q=false;
+  for(let i=0;i<text.length;i++){const ch=text[i];
+    if(q){if(ch==='"'){if(text[i+1]==='"'){c+='"';i++}else q=false}else c+=ch}
+    else if(ch==='"'&&c==="")q=true;
+    else if(ch===sep){row.push(c);c=""}
+    else if(ch==="\n"){row.push(c);rows.push(row);row=[];c=""}
+    else if(ch!=="\r")c+=ch}
+  if(c!==""||row.length){row.push(c);rows.push(row)}
+  return rows.filter(r=>r.some(x=>String(x).trim()!==""));
+}
+const rcUp=v=>String(v==null?"":v).trim().toUpperCase();
+/* system stock file: any bad row rejects the whole file */
+function rcSystem(text,phys){ /* phys: physical count file — Seller column optional, qty 0 with blank SKU = empty bin */
+  const g=rcCsv(text),errors=[],rows=[];
+  const head=(g[0]||[]).map(h=>String(h).toLowerCase().replace(/[^a-z]/g,""));
+  const col=(...n)=>head.findIndex(h=>n.indexOf(h)>=0);
+  const ix={category:col("category"),bin:col("shelf","bin","bincode","shelfcode","location"),sku:col("sku","ean","skucode","barcode"),seller:col("seller","sellar","sellername"),qty:col("qty","quantity"),
+    batch:col("batch","batchno","batchcode"),mfg:col("mfg","mfgdate"),exp:col("expiry","exp","expirydate")};
+  (phys?["bin","sku","qty"]:["bin","sku","seller","qty"]).forEach(k=>{if(ix[k]<0)errors.push("Column nahi mila: "+({bin:"Shelf",sku:"SKU",seller:"Seller",qty:"Qty"})[k])});
+  if(errors.length)return{rows,errors};
+  g.slice(1).forEach((r,n)=>{
+    const get=k=>ix[k]<0?"":String(r[ix[k]]==null?"":r[ix[k]]).trim();
+    const bin=rcUp(get("bin")),sku=rcUp(get("sku")),seller=get("seller"),qs=get("qty"),mfg=rcDate(get("mfg")),exp=rcDate(get("exp")),why=[];
+    if(!bin)why.push("Shelf khali");
+    if(!sku){if(!(phys&&qs==="0"))why.push("SKU khali")}else if(/^\d(\.\d+)?E\+\d+$/.test(sku))why.push("EAN Excel me kharab ho gaya (E+). Column ko Text karein");
+    if(!seller&&(!phys||ix.seller>=0))why.push("Seller khali");
+    if(!/^\d+$/.test(qs))why.push("Qty galat");
+    if(mfg===null)why.push("MFG date samajh nahi aayi (dd-mm-yyyy likhein)");
+    if(exp===null)why.push("Expiry date samajh nahi aayi (dd-mm-yyyy likhein)");
+    if(why.length)errors.push("Row "+(n+2)+": "+why.join(", "));
+    else rows.push({bin,sku,seller,qty:+qs,batch:rcUp(get("batch")),mfg,exp,category:rcUp(get("category"))});
+  });
+  return{rows,errors};
+}
+/* level "sku" | "batch"; dir "system" (correct the system to match the floor) | "physical" (move goods to match the system) */
+function rcBuild(sysAll,phy,o){
+  const batch=o.level==="batch",ex=[],skip=new Set();
+  const audited=new Set(phy.map(r=>r.bin));
+  const sys=o.full?sysAll:sysAll.filter(r=>audited.has(r.bin));
+  const lot=r=>batch?r.mfg+"|"+r.exp:"|";
+  const drop=(sku,why)=>{if(!skip.has(sku)){skip.add(sku);ex.push({sku,why})}};
+  if(batch){
+    const dated=new Set(sys.concat(phy).filter(r=>r.qty>0&&(r.mfg||r.exp)).map(r=>r.sku));
+    sys.concat(phy).forEach(r=>{if(r.qty>0&&dated.has(r.sku)&&!(r.mfg&&r.exp))drop(r.sku,"MFG/Expiry adhoora: bin "+r.bin+" me date khali hai")});
+  }
+  const cmp=new Map();
+  const add=(r,side)=>{const k=[r.bin,r.sku,lot(r)].join("~");let x=cmp.get(k);
+    if(!x)cmp.set(k,x={bin:r.bin,sku:r.sku,mfg:batch?r.mfg:"",exp:batch?r.exp:"",sys:0,phy:0,batches:new Set()});
+    x[side]+=r.qty;if(r.batch)x.batches.add(r.batch)};
+  sys.forEach(r=>add(r,"sys"));phy.forEach(r=>add(r,"phy"));
+  const list=[...cmp.values()].filter(x=>x.sys||x.phy).sort((a,b)=>(a.bin+a.sku+a.mfg+a.exp).localeCompare(b.bin+b.sku+b.mfg+b.exp));
+  const from=o.dir==="system"?"sys":"phy",to=o.dir==="system"?"phy":"sys";
+  const zone=(bin,sku)=>o.strict?bin:bin+"~"+sku;
+  if(batch){ /* the end state itself must obey: one MFG+Expiry per bin */
+    const z=new Map();list.forEach(x=>{if(x[to]>0){const k=zone(x.bin,x.sku);if(!z.has(k))z.set(k,[]);z.get(k).push(x)}});
+    z.forEach(a=>{if(new Set(a.map(x=>x.mfg+"|"+x.exp)).size>1)a.forEach(x=>drop(x.sku,"Bin "+x.bin+" me "+(o.dir==="system"?"physical":"system")+" stock me hi do alag MFG/Expiry hain. Pehle ise alag karein"))});
+  }
+  for(let round=0;;round++){
+    const inc=list.filter(x=>!skip.has(x.sku));
+    const items=new Map();inc.forEach(x=>{const k=x.sku+"~"+x.mfg+"~"+x.exp;if(!items.has(k))items.set(k,[]);items.get(k).push(x)});
+    const out=[],moves=[],inn=[];
+    items.forEach(a=>{
+      const take=a.filter(x=>x[from]>x[to]).map(x=>({x,n:x[from]-x[to]})).sort((p,q)=>q.n-p.n||p.x.bin.localeCompare(q.x.bin));
+      const give=a.filter(x=>x[to]>x[from]).map(x=>({x,n:x[to]-x[from]})).sort((p,q)=>q.n-p.n||p.x.bin.localeCompare(q.x.bin));
+      const step=(type,s,f,t,n)=>({type,from:f,to:t,sku:s.sku,mfg:s.mfg,exp:s.exp,batch:[...s.batches].join("/"),qty:n});
+      let i=0,j=0;
+      while(i<take.length&&j<give.length){const n=Math.min(take[i].n,give[j].n);
+        moves.push(step("MOVE",take[i].x,take[i].x.bin,give[j].x.bin,n));take[i].n-=n;give[j].n-=n;if(!take[i].n)i++;if(!give[j].n)j++}
+      take.slice(i).forEach(p=>out.push(step("OUT",p.x,p.x.bin,"",p.n)));
+      give.slice(j).forEach(p=>inn.push(step("IN",p.x,"",p.x.bin,p.n)));
+    });
+    const state=new Map();
+    const bump=(bin,sku,lk,n)=>{const z=zone(bin,sku);if(!state.has(z))state.set(z,new Map());const m=state.get(z),k=sku+"~"+lk;m.set(k,(m.get(k)||0)+n)};
+    const free=s=>{if(!batch)return true;const m=state.get(zone(s.to,s.sku));if(!m)return true;const mine=s.mfg+"~"+s.exp;
+      for(const[k,n]of m)if(n>0&&k.slice(k.indexOf("~")+1)!==mine)return false;return true};
+    list.forEach(x=>{if(x[from])bump(x.bin,x.sku,x.mfg+"~"+x.exp,x[from])});
+    const steps=[],run=s=>{steps.push(s);if(s.from)bump(s.from,s.sku,s.mfg+"~"+s.exp,-s.qty);if(s.to)bump(s.to,s.sku,s.mfg+"~"+s.exp,s.qty)};
+    out.forEach(run);
+    let pend=moves.slice(),temp=0,stuck=null;
+    while(pend.length&&!stuck){
+      const i=pend.findIndex(free);
+      if(i>=0){run(pend.splice(i,1)[0]);continue}
+      let done=false;
+      for(const m of pend){ /* swap between bins: park the blocking lot in a temporary bin first */
+        const p=pend.find(p=>p.from===m.to&&!/^TEMP-/.test(p.from)&&(o.strict||p.sku===m.sku)&&(p.mfg!==m.mfg||p.exp!==m.exp));
+        if(p){const t="TEMP-HOLD-"+(++temp);run(Object.assign({},p,{to:t}));p.from=t;done=true;break}
+      }
+      if(!done)stuck=pend[0];
+    }
+    if(!stuck)inn.forEach(s=>{if(!stuck){if(free(s))run(s);else stuck=s}});
+    if(stuck){drop(stuck.sku,"Bin "+stuck.to+" me doosri MFG/Expiry ka maal pada hai, transfer process nahi hoga");if(round>list.length)throw new Error("Recon plan nahi ban paya");continue}
+    rcVerify(list.filter(x=>!skip.has(x.sku)),steps,from,to);
+    return{steps,compare:list.map(x=>Object.assign({},x,{batches:[...x.batches].join("/"),diff:x.phy-x.sys,excluded:skip.has(x.sku)})),exceptions:ex,
+      notAudited:o.full?0:sysAll.length-sys.length};
+  }
+}
+/* replay every step: nothing may go below zero and the end must equal the target exactly */
+function rcVerify(list,steps,from,to){
+  const m=new Map(),key=(b,s)=>[b,s.sku,s.mfg,s.exp].join("~");
+  list.forEach(x=>m.set(key(x.bin,x),(m.get(key(x.bin,x))||0)+x[from]));
+  steps.forEach(s=>{
+    if(s.from){const k=key(s.from,s),n=(m.get(k)||0)-s.qty;if(n<0)throw new Error("Recon check fail (negative): "+s.from+" "+s.sku);m.set(k,n)}
+    if(s.to){const k=key(s.to,s);m.set(k,(m.get(k)||0)+s.qty)}
+  });
+  list.forEach(x=>{const k=key(x.bin,x);if((m.get(k)||0)!==x[to])throw new Error("Recon check fail: "+x.bin+" "+x.sku);m.delete(k)});
+  m.forEach((n,k)=>{if(n)throw new Error("Recon check fail: "+k)});
+}
+/* ==== Dashboard: Blind scan figures come ONLY from the Google Sheet (WMS_Blind_Scan) ==== */
+let BD={rows:null,at:0,err:"",busy:false};
+async function bdLoad(force){
+  if(BD.busy||(!force&&Date.now()-BD.at<30000))return;
+  BD.busy=true;BD.at=Date.now();
+  try{const j=await cloudCall({key:S.cloud.key,action:"blindRows"},null,45000);
+    BD.rows=j.data.rows.map(r=>({id:r[0],bin:rcUp(r[1]),sku:rcUp(r[2]),category:r[3],batch:rcUp(r[4]),mfg:r[5],exp:r[6],qty:num(r[7]),ts:r[8],user:r[9]||"—",seller:String(r[10]||"").trim()}));BD.err=""}
+  catch(e){BD.rows=null;BD.err=/Unknown POST/.test(e.message)?"Code.gs purana hai. Naya code deploy karein (New version).":(e.message||"Google Sheet se data nahi mila")}
+  BD.busy=false;if(S.view==="dash"||S.view==="recon")render();
+}
+function rcTable(head,rows){
+  const td="padding:6px 8px;border-bottom:1px solid #8884;text-align:left;white-space:nowrap";
+  return el("div",{style:"overflow:auto;max-height:360px"},el("table",{style:"border-collapse:collapse;width:100%;font-size:13px"},
+    el("thead",{},el("tr",{},head.map(h=>el("th",{style:td,text:h})))),el("tbody",{},rows.map(r=>el("tr",{},r.map(c=>el("td",{style:td,text:String(c)})))))));
+}
+function bdGroup(rows,field,today){
+  const m=new Map();rows.forEach(r=>{const name=r[field]||"(khali)",k=name.toLowerCase();let x=m.get(k);if(!x)m.set(k,x={name,total:0,today:0,last:""});
+    x.total+=r.qty;if(String(r.ts).slice(0,10)===today)x.today+=r.qty;if(r.ts>x.last)x.last=r.ts});
+  return[...m.values()];
+}
+function bdCsv(rows,name){
+  if(!rows.length){toast("Abhi koi data nahi hai","err");return}
+  download(name,"\ufeff"+toCsv([["Seller","Bin","EAN","Category","Batch","MFG","Expiry","Qty","User","Scanned At"],...rows.map(r=>[r.seller,r.bin,r.sku,r.category,r.batch,r.mfg,r.exp,r.qty,r.user,r.ts])]));
+}
+function blDashCard(){
+  setTimeout(()=>bdLoad(false),0);
+  const card=el("div",{class:"card"},el("h3",{text:"Blind Scanning"}),
+    el("button",{type:"button",class:"btn ghost sm",onclick(){BD.at=0;bdLoad(true);toast("Refresh ho raha hai")}},"Refresh"));
+  if(!BD.rows){card.append(el("div",{class:BD.err?"banner w":"hint",text:BD.err||"Google Sheet se data aa raha hai…"}));return card}
+  const today=new Date().toLocaleDateString("en-CA",{timeZone:"Asia/Kolkata"}),me=String(S.me.name||"").toLowerCase();
+  const mine=BD.rows.filter(r=>r.user.toLowerCase()===me),sum=a=>a.reduce((n,r)=>n+r.qty,0),isToday=r=>String(r.ts).slice(0,10)===today;
+  const sellers=bdGroup(BD.rows,"seller",today).sort((a,b)=>b.last.localeCompare(a.last));
+  const users=bdGroup(BD.rows,"user",today).sort((a,b)=>b.total-a.total||a.name.localeCompare(b.name));
+  card.append(
+    el("div",{class:"tiles"},tile("Total saved qty",fmt(sum(BD.rows)),"Sabhi users","y"),tile("Aaj ka scan",fmt(sum(BD.rows.filter(isToday))),"Sabhi users"),
+      tile("Mera total",fmt(sum(mine)),S.me.name),tile("Mera aaj ka",fmt(sum(mine.filter(isToday))),"Ab tak")),
+    el("h4",{text:"Seller wise (sabhi users)"}),rcTable(["Seller","Total qty","Aaj","Status"],sellers.map((x,i)=>[x.name,fmt(x.total),fmt(x.today),i===0?"In process (latest scan)":"Last: "+x.last.slice(0,16)])),
+    el("h4",{text:"User ranking"}),rcTable(["Rank","User","Total qty","Aaj"],users.map((x,i)=>[i+1,x.name,fmt(x.total),fmt(x.today)])),
+    el("div",{class:"row",style:"margin-top:10px;gap:8px"},el("button",{type:"button",class:"btn hv sm",onclick(){bdCsv(mine,"my-scan-data.csv")}},"Download mera data"),
+      isAdmin()?el("button",{type:"button",class:"btn ghost sm",onclick(){bdCsv(BD.rows,"all-scan-data.csv")}},"Download sabka data"):null),
+    el("div",{class:"hint",text:"Sirf Google Sheet me save (submitted) data · "+new Date(BD.at).toLocaleTimeString("en-IN")}));
+  return card;
+}
+
+/* ==== Reconciliation screen ==== */
+const RC={sys:null,errors:[],file:"",phys:null,physErrors:[],physFile:"",seller:"",source:"blind",level:"sku",dir:"",full:false,strict:false,checked:false};
+function rcPhysical(){
+  const sel=RC.seller.toLowerCase(),sysSkus=new Set(RC.sys.map(r=>r.sku)),block=[],warn=[];let rows=[];
+  if(RC.source==="blind"){
+    const bins=new Set(BD.rows.filter(r=>r.seller.toLowerCase()===sel).map(r=>r.bin));
+    const blank=BD.rows.filter(r=>!r.seller&&bins.has(r.bin));
+    if(blank.length)block.push(blank.length+" rows me Seller khali hai (bin "+blank[0].bin+"). Sheet me Seller bharein.");
+    rows=BD.rows.filter(r=>r.seller.toLowerCase()===sel);
+    rows.filter(r=>(eanProblem(r.sku)&&!sysSkus.has(r.sku))||!(r.qty>0)||!Number.isInteger(r.qty)).slice(0,5).forEach(r=>block.push("Galat entry Sheet me: bin "+r.bin+", EAN "+r.sku+", qty "+r.qty+". Re-open karke theek karein."));
+    const ids=new Map();rows.forEach(r=>{if(!ids.has(r.bin))ids.set(r.bin,new Set());ids.get(r.bin).add(r.id)});
+    const twice=[...ids].filter(x=>x[1].size>1).map(x=>x[0]);
+    if(twice.length)warn.push(twice.length+" bin ek se zyada baar submit hue hain, qty double ho sakti hai: "+twice.slice(0,15).join(", "));
+    rows=rows.map(r=>({bin:r.bin,sku:r.sku,qty:r.qty,batch:r.batch,mfg:rcDate(r.mfg)||"",exp:rcDate(r.exp)||""}));
+  }else if(RC.source==="file"){
+    if(!RC.phys)return{rows,warn,block:["Physical scan file upload karein."]};
+    rows=RC.phys.filter(r=>!r.seller||r.seller.toLowerCase()===sel);
+    const other=RC.phys.length-rows.length;
+    if(other)warn.push(other+" rows doosre seller ki hain, shamil nahi ki gayin.");
+    rows.filter(r=>r.sku&&eanProblem(r.sku)&&!sysSkus.has(r.sku)).slice(0,5).forEach(r=>block.push("Physical file me galat EAN: bin "+r.bin+", "+r.sku));
+  }else{
+    const done=S.lines.filter(l=>S.shelfDone[l.shelf]);let unknown=0;
+    done.forEach(l=>{const sku=rcUp(l.sku),s=String(l.seller||sellerOf(l.shelf,l.sku)||(RC.sys.find(r=>r.sku===sku)||{}).seller||"").trim().toLowerCase();
+      if(!s&&num(l.qty)>0)unknown++;
+      if(s===sel)rows.push({bin:rcUp(l.shelf),sku,qty:num(l.qty),batch:rcUp(l.batch),mfg:rcDate(l.mfg)||"",exp:rcDate(l.exp)||""})});
+    if(unknown)warn.push(unknown+" scanned entries ka seller pata nahi hai, wo is recon me shamil NAHI hain.");
+  }
+  if(!rows.length)block.push("Is seller ka koi physical scan data nahi mila.");
+  return{rows,block,warn};
+}
+let xlsxP=null;
+const loadXlsx=()=>window.XLSX?Promise.resolve(window.XLSX):xlsxP||(xlsxP=new Promise((res,rej)=>{const t=el("script",{src:"https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"});
+  t.onload=()=>res(window.XLSX);t.onerror=()=>{xlsxP=null;rej(new Error("Excel library load nahi hui, internet check karein"))};document.head.append(t)}));
+const rcAction=(s,dir)=>dir==="system"?{MOVE:"System me transfer karein",OUT:"System se kam karein (short)",IN:"System me add karein (excess)"}[s.type]
+  :{MOVE:"Maal uthakar To location par rakhein",OUT:"Extra maal: hold area me rakhein",IN:"Maal short hai: dhoondhein"}[s.type];
+function rcSheets(res){
+  const b=RC.level==="batch",lotH=b?["Batch","MFG","Expiry"]:[],lot=x=>b?[x.batches!==undefined?x.batches:x.batch,x.mfg,x.exp]:[];
+  return{
+    Movement:[["Step","Action","From Location","To Location","EAN",...lotH,"Qty"],...res.steps.map((s,i)=>[i+1,rcAction(s,RC.dir),s.from,s.to,s.sku,...lot(s),s.qty])],
+    Comparison:[["Bin","EAN",...lotH,"System Qty","Physical Qty","Difference","Status"],...res.compare.map(x=>[x.bin,x.sku,...lot(x),x.sys,x.phy,x.diff,(x.diff>0?"Excess":x.diff<0?"Short":"Match")+(x.excluded?" (movement me nahi)":"")])],
+    Exceptions:[["EAN","Problem"],...res.exceptions.map(e=>[e.sku,e.why])]};
+}
+async function rcDownload(res,info){
+  try{const X=await loadXlsx(),wb=X.utils.book_new(),sh=rcSheets(res);
+    sh.Summary=[["Seller",RC.seller],["Level",RC.level==="batch"?"Batch (EAN+MFG+Expiry)":"SKU (EAN)"],["Mode",RC.dir==="system"?"System ko physical ke hisaab se theek karna":"Physical maal ko system ke hisaab se rakhna"],
+      ["System file",RC.file],["Physical data",RC.source==="blind"?"Blind scan":RC.source==="reco"?"Reco scan":"File: "+RC.physFile],["Scope",RC.full?"Poora audit: unscanned bin = khali":"Sirf scan kiye gaye bins"],["Generated",new Date().toLocaleString("en-IN")],...info.map(t=>["Dhyan dein",t])];
+    ["Summary","Movement","Comparison","Exceptions"].forEach(n=>X.utils.book_append_sheet(wb,X.utils.aoa_to_sheet(sh[n]),n));
+    X.writeFile(wb,"recon-"+RC.level+"-"+RC.dir+"-"+RC.seller.replace(/[^\w-]+/g,"_")+".xlsx");
+  }catch(e){toast(e.message||"Download nahi hua","err")}
+}
+function vRecon(host){
+  const redo=()=>{RC.checked=false;render()};
+  const radio=(label,key,opts)=>el("div",{class:"card"},el("h4",{text:label}),el("div",{class:"seg"},opts.map(o=>el("button",{type:"button","aria-pressed":String(RC[key]===o[0]),onclick(){RC[key]=o[0];redo()}},o[1]))));
+  host.append(el("h2",{text:"Reconciliation"}),el("div",{class:"card"},el("h4",{text:"1. System stock file (CSV)"}),
+    el("div",{class:"hint",text:"Columns: Category, Shelf, SKU, Seller, Qty, Batch, MFG, Expiry. Date dd-mm-yyyy. Cosmetics me batch wise alag row."}),
+    el("input",{type:"file",accept:".csv,.txt,.tsv",async onchange(e){const f=e.target.files[0];if(!f)return;const p=rcSystem(await f.text());RC.file=f.name;RC.errors=p.errors;RC.sys=p.errors.length||!p.rows.length?null:p.rows;RC.seller="";e.target.blur();redo()}}),
+    el("button",{type:"button",class:"btn ghost sm",onclick:downloadCategoryTemplate},"Template download"),
+    RC.errors.length?el("div",{class:"banner w"},el("div",{text:"File reject hui. "+RC.errors.length+" galti:"}),RC.errors.slice(0,10).map(t=>el("div",{text:t}))):null,
+    RC.sys?el("div",{class:"hint",text:"✓ "+RC.file+" · "+RC.sys.length+" rows · "+fmt(RC.sys.reduce((a,r)=>a+r.qty,0))+" pcs"}):null));
+  if(!RC.sys)return;
+  const sellers=[...new Map(RC.sys.map(r=>[r.seller.toLowerCase(),r.seller])).values()];
+  if(sellers.length===1)RC.seller=sellers[0];
+  const sel=el("select",{onchange(){RC.seller=sel.value;sel.blur();redo()}},[el("option",{value:"",text:"— Seller chunein —"}),...sellers.map(x=>el("option",{value:x,text:x}))]);
+  sel.value=RC.seller;
+  const tick=(key,text)=>{const c=el("input",{type:"checkbox",onchange(){RC[key]=c.checked;redo()}});c.checked=RC[key];return el("label",{style:"display:flex;gap:8px;padding:4px 0"},c,text)};
+  host.append(el("div",{class:"card"},el("h4",{text:"2. Seller"}),sel,tick("full","Audit poora ho gaya: jo bin scan nahi hua use KHALI maanein"),tick("strict","Ek bin me kisi bhi SKU ki sirf ek hi MFG+Expiry (strict rule)")),
+    radio("3. Physical data","source",[["blind","Blind scan"],["reco","Reco scan"],["file","Excel / CSV file"]]),
+    RC.source==="file"?el("div",{class:"card"},el("h4",{text:"Physical scan file (CSV)"}),
+      el("div",{class:"hint",text:"Columns: Shelf, SKU, Qty (zaruri). Seller, Batch, MFG, Expiry (optional). Seller column na ho to poori file upar chune seller ki maani jayegi. Khali bin: SKU khali, Qty 0."}),
+      el("input",{type:"file",accept:".csv,.txt,.tsv",async onchange(e){const f=e.target.files[0];if(!f)return;const p=rcSystem(await f.text(),true);RC.physFile=f.name;RC.physErrors=p.errors;RC.phys=p.errors.length||!p.rows.length?null:p.rows;e.target.blur();redo()}}),
+      el("button",{type:"button",class:"btn ghost sm",onclick(){download("physical-scan-template.csv","\ufeff"+toCsv([["Shelf","SKU","Seller","Qty","Batch","MFG","Expiry"],["A-01-01","8901234567890","Seller One",10,"","",""],["A-01-02","8901234567891","Seller One",5,"B001","01-05-2026","01-05-2028"],["A-01-03","","Seller One",0,"","",""]]))}},"Physical template download"),
+      RC.physErrors.length?el("div",{class:"banner w"},el("div",{text:"File reject hui. "+RC.physErrors.length+" galti:"}),RC.physErrors.slice(0,10).map(t=>el("div",{text:t}))):null,
+      RC.phys?el("div",{class:"hint",text:"✓ "+RC.physFile+" · "+RC.phys.length+" rows · "+fmt(RC.phys.reduce((a,r)=>a+r.qty,0))+" pcs"}):null):null,
+    radio("4. Level","level",[["sku","SKU Level (EAN)"],["batch","Batch Level (EAN+MFG+EXP)"]]),
+    radio("5. Kaunsa badalna hai?","dir",[["physical","Physical maal (system ke hisaab se)"],["system","System (physical ke hisaab se)"]]));
+  if(!RC.seller||!RC.dir){host.append(el("div",{class:"hint",text:"Seller aur step 5 chunein."}));return}
+  if(RC.source==="blind"){
+    setTimeout(()=>bdLoad(false),0);
+    if(!BD.rows){host.append(el("div",{class:BD.err?"banner w":"hint",text:BD.err||"Sheet se scan data aa raha hai…"}));return}
+  }
+  const p=rcPhysical();
+  if(p.block.length){host.append(el("div",{class:"banner w"},el("b",{text:"Pehle ye theek karein:"}),p.block.map(t=>el("div",{text:t}))));return}
+  let res;try{res=rcBuild(RC.sys.filter(r=>r.seller.toLowerCase()===RC.seller.toLowerCase()),p.rows,RC)}catch(e){host.append(el("div",{class:"banner w",text:e.message}));return}
+  const info=p.warn.slice();
+  if(res.notAudited)info.push(res.notAudited+" system rows un bins ki hain jo scan nahi hue, unhe chheda nahi gaya.");
+  if(res.exceptions.length)info.push(res.exceptions.length+" EAN movement se bahar hain (Exceptions sheet dekhein).");
+  if(RC.level==="sku"&&p.rows.some(r=>r.exp))info.push("MFG/Expiry wale maal ke liye movement Batch Level se hi karein.");
+  info.push("Sabhi devices ke pending bins upload hone ke baad hi ye file use karein.");
+  const short=res.compare.filter(x=>x.diff<0).reduce((a,x)=>a-x.diff,0),excess=res.compare.filter(x=>x.diff>0).reduce((a,x)=>a+x.diff,0);
+  const ok=el("input",{type:"checkbox",onchange(){RC.checked=ok.checked;dl.disabled=!ok.checked}});ok.checked=RC.checked;
+  const dl=el("button",{type:"button",class:"btn hv",onclick(){rcDownload(res,info)}},"Download Excel");dl.disabled=!RC.checked;
+  const sh=rcSheets(res);
+  host.append(el("div",{class:"card"},el("div",{class:"tiles"},tile("System qty",fmt(res.compare.reduce((a,x)=>a+x.sys,0)),""),tile("Physical qty",fmt(res.compare.reduce((a,x)=>a+x.phy,0)),""),tile("Bin level short / excess",fmt(short)+" / "+fmt(excess),""),tile("Movement steps",fmt(res.steps.length),"")),
+    el("div",{class:"banner w"},info.map(t=>el("div",{text:"• "+t}))),
+    el("label",{style:"display:flex;gap:8px;padding:8px 0"},ok,"Maine upar ki baatein check kar li hain"),dl),
+    el("div",{class:"card"},el("h4",{text:"Movement (pehle 50) — steps isi kram me karein"}),rcTable(sh.Movement[0],sh.Movement.slice(1,51))),
+    el("div",{class:"card"},el("h4",{text:"Comparison (pehle 50)"}),rcTable(sh.Comparison[0],sh.Comparison.slice(1,51))));
+}
 function vDash(host,t){
   host.append(blDashCard());
+  if(!isAdmin()&&rightsOf(S.me).indexOf("dash")<0)return;
   const pct=t.shelves?((t.done/t.shelves)*100):0;
   const skuPct=t.skuTotal?((t.skuCounted/t.skuTotal)*100):0;
   const myQty=S.lines.filter(l=>l.by===S.me.id||(l.userQty&&num(l.userQty[S.me.id])>0)).reduce((a,l)=>a+(l.userQty?num(l.userQty[S.me.id]):num(l.qty)),0);
@@ -1474,10 +1738,10 @@ async function downloadCategoryTemplate(){
   // optional Downloads helper, which may not be available in every deployment.
   S.cfg.templateDownloaded=true;
   save("state");
-  const rows=[["Category","Shelf","SKU","Seller","Qty","Shelf Life Months"],
-    ["Apparel","A-01-01","8901234567890","Seller One",10,""],
-    ["Cosmetics","A-01-02","8901234567891","Seller Two",5,24],
-    ["Electronics","A-01-03","8901234567892","Seller Three",8,""]];
+  const rows=[["Category","Shelf","SKU","Seller","Qty","Batch","MFG","Expiry","Shelf Life Months"],
+    ["Apparel","A-01-01","8901234567890","Seller One",10,"","","",""],
+    ["Cosmetics","A-01-02","8901234567891","Seller Two",5,"B001","01-05-2026","01-05-2028",24],
+    ["Electronics","A-01-03","8901234567892","Seller Three",8,"","","",""]];
   const csv="\uFEFF"+toCsv(rows);
   try{
     const blob=new Blob([csv],{type:"text/csv;charset=utf-8;"});
@@ -1855,13 +2119,6 @@ function blTotals(){
 function blTiles(qty,bins,last){return el("div",{class:"tiles"},
   tile("Total scanned qty",fmt(qty),bins+" bins","y"),
   tile("Last scanned qty",last?fmt(num(last.qty)):"—",last?last.sku+" · "+last.bin:"Abhi koi scan nahi"))}
-function blDashCard(){
-  const s=blTotals(),body=el("div",{},blTiles(s.qty,s.bins,s.last));
-  const note=el("div",{class:"hint",text:"Is device ka data"});
-  if(cloudReady())cloudCall({key:S.cloud.key,action:"blindStats"},null,15000).then(j=>{
-    const d=j.data;body.replaceChildren(blTiles(d.qty,d.bins,d.last));note.textContent="Sabhi devices ke submitted bins (Google Sheet se)"}).catch(()=>{});
-  return el("div",{class:"card"},el("h3",{text:"Blind Scanning"}),body,note);
-}
 function sellerField(){
   const names=[...new Set(S.master.map(r=>r.seller).concat(blHistory().flatMap(h=>h.rows.map(r=>r.seller))).filter(Boolean))].sort();
   const i=kbAttrs(el("input",{type:"text",list:"sellerList",autocomplete:"off",placeholder:"Seller ka naam likhein",
@@ -1874,13 +2131,12 @@ function vBlind(host){
   host.append(el("div",{id:"blPend",style:"margin-bottom:8px"}),el("div",{class:"row",style:"margin-bottom:8px"},
     el("button",{type:"button",class:"btn ghost sm",onclick(){blErr="";flushBlind();toast("Upload try ho raha hai")}},"Upload now"),
     el("button",{type:"button",class:"btn ghost sm",onclick:blDownload},"Download backup"),
-    el("button",{type:"button",class:"btn ghost sm",onclick:blResend},"Missing data bhejein")));
+    el("button",{type:"button",class:"btn ghost sm",onclick(){S.view="dash";BD.at=0;render()}},"Mera data / Dashboard")));
   setTimeout(blShow,0);
   const box=(ph,onEnter)=>{const i=el("input",{class:"big",type:"text",placeholder:ph,autocomplete:"off",autocapitalize:"characters",spellcheck:"false",
     onkeydown(e){if(e.key==="Enter"){e.preventDefault();const v=norm(i.value);if(v)onEnter(v,i)}}});kbAttrs(i,"text");i.dataset.scan="1";return i};
   const okBtn=(label,i)=>el("button",{type:"button",class:"btn hv",style:"margin-top:8px",onclick(){i.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter"}))}},label);
   if(!BL.bin){
-    const s=blTotals();host.append(blTiles(s.qty,s.bins,s.last));
     const bin=box("Scan bin barcode…",(v,i)=>{if(!isBinCode(v))return wrongBin(i);if(!BL.seller){toast("Pehle Seller ka naam dalein","err");i.value="";return}openBlindBin(v)});
     host.append(el("div",{class:"card"},sellerField(),el("div",{class:"lblrow"},el("span",{text:"Bin scan"}),kbButton(bin)),bin,okBtn("Open bin",bin)));
     setTimeout(()=>focusNoKb(bin),30);return;
@@ -1924,7 +2180,8 @@ function vBlind(host){
   const sum=()=>BL.rows.reduce((a,x)=>a+x.qty,0);
   const totalsHost=el("div");
   function paintList(){
-    const s=blTotals();totalsHost.replaceChildren(blTiles(s.qty,s.bins,s.last));
+    const last=BL.rows[BL.rows.length-1];
+    totalsHost.replaceChildren(el("div",{class:"tiles"},tile("Is bin me qty",fmt(sum()),BL.rows.length+" entries","y"),tile("Last scanned qty",last?fmt(num(last.qty)):"—",last?last.sku:"")));
     listHost.replaceChildren(el("h3",{text:fmt(sum())+" pcs · "+BL.rows.length+" entries"+(BL.rows.length>30?" (last 30)":"")}),
       ...BL.rows.filter((x,n)=>n>=BL.rows.length-30||rowProblem(x)).reverse().map(x=>el("div",{class:"row",style:"justify-content:space-between;margin-bottom:6px"},
         el("span",{class:"code",style:rowProblem(x)?"color:#c62828;font-weight:700":"",text:(rowProblem(x)?"⚠ GALAT: ":"")+x.sku+" × "+x.qty+(x.seller?" · "+x.seller:"")+(x.exp?" · Exp "+x.exp:"")}),
